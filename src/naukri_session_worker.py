@@ -227,7 +227,7 @@ class NaukriSessionWorker:
         self.account_name: str = ""
         self.search_state: str = "idle"  # idle | running | stopping | completed | error
         self.activity: str = (
-            "Step 1: Sign in headlessly with Naukri credentials/cookies (or Open Desktop Login), then Test Access."
+            "Step 1: Enter Mobile Number & Send OTP (headless) or Import Cookies / Open Desktop Login, then Start Search."
         )
         self.pages_scanned: int = 0
         self.cycles_completed: int = 0
@@ -247,23 +247,30 @@ class NaukriSessionWorker:
             return False
         return not _has_desktop_display()
 
+    def _mark_context_closed(self) -> None:
+        self._context = None
+        self._context_headless = None
+        self.login_window_open = False
+
     async def _ensure_context(self, headless: Optional[bool] = None):
         """Reuse or launch a persistent Chromium/Chrome/Edge browser context."""
         from playwright.async_api import async_playwright
 
         use_headless = self.headless_mode if headless is None else headless
 
-        # Check if existing context is alive with matching headless mode
+        # Check if existing context & underlying browser are still alive with matching headless mode
         if self._context is not None:
             try:
-                _ = self._context.pages
-                if self._context_headless == use_headless:
+                browser = getattr(self._context, "browser", None)
+                is_alive = browser is None or browser.is_connected()
+                if is_alive and self._context_headless == use_headless:
                     return self._context
-                await self._close_context()
             except Exception:
-                await self._close_context()
+                pass
+            await self._close_context()
 
-        self._pw = await async_playwright().start()
+        if self._pw is None:
+            self._pw = await async_playwright().start()
         launch_args = [
             "--disable-blink-features=AutomationControlled",
             "--no-sandbox",
@@ -284,11 +291,31 @@ class NaukriSessionWorker:
                     kwargs["channel"] = channel
                 self._context = await self._pw.chromium.launch_persistent_context(**kwargs)
                 self._context_headless = use_headless
+                try:
+                    self._context.on("close", lambda _c: self._mark_context_closed())
+                except Exception:
+                    pass
                 return self._context
             except Exception as exc:
                 last_exc = exc
                 continue
         raise RuntimeError(f"Could not launch Chromium/Chrome/Edge for Naukri session: {last_exc}")
+
+    async def _get_page(self, headless: Optional[bool] = None):
+        """Return an open (ctx, page), automatically reopening the browser if the user closed it."""
+        ctx = await self._ensure_context(headless=headless)
+        try:
+            for p in list(ctx.pages):
+                if not p.is_closed():
+                    return ctx, p
+            return ctx, await ctx.new_page()
+        except Exception:
+            await self._close_context()
+            ctx = await self._ensure_context(headless=headless)
+            for p in list(ctx.pages):
+                if not p.is_closed():
+                    return ctx, p
+            return ctx, await ctx.new_page()
 
     async def _close_context(self) -> None:
         if self._context is not None:
@@ -341,8 +368,7 @@ class NaukriSessionWorker:
             return self.status_snapshot()
         async with self._login_lock:
             self.headless_mode = False
-            ctx = await self._ensure_context(headless=False)
-            page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+            _ctx, page = await self._get_page(headless=False)
             await page.goto("https://www.naukri.com/nlogin/login", wait_until="domcontentloaded", timeout=30000)
             await page.bring_to_front()
             self.login_window_open = True
@@ -350,11 +376,23 @@ class NaukriSessionWorker:
             self.activity = "Naukri browser window opened. Sign in manually, then click 'Test Account Access'."
             return self.status_snapshot()
 
-    async def login_with_credentials(self, email: str, password: str) -> dict:
-        """Sign into Naukri headlessly using email/username and password."""
-        clean_email = (email or "").strip()
-        if not clean_email or not password:
-            self.last_error = "Enter both Naukri email/username and password."
+    @staticmethod
+    def normalize_mobile_number(mobile: str) -> str:
+        """Normalize an Indian mobile number to 10 digits (e.g. '9876543210'), or '' if invalid."""
+        digits = re.sub(r"\D", "", mobile or "")
+        if len(digits) == 12 and digits.startswith("91"):
+            digits = digits[2:]
+        elif len(digits) == 11 and digits.startswith("0"):
+            digits = digits[1:]
+        if len(digits) == 10 and digits[0] in "6789":
+            return digits
+        return ""
+
+    async def request_mobile_otp(self, mobile: str) -> dict:
+        """Start headless Naukri login with mobile number and trigger OTP."""
+        digits = self.normalize_mobile_number(mobile)
+        if not digits:
+            self.last_error = "Enter a valid 10-digit Indian mobile number (starting with 6-9)."
             self.activity = self.last_error
             return self.status_snapshot()
 
@@ -362,10 +400,9 @@ class NaukriSessionWorker:
             self.headless_mode = True
             self.otp_required = False
             self.last_error = ""
-            self.activity = "Signing into Naukri headlessly..."
+            self.activity = f"Opening Naukri login headlessly to send OTP to +91 {digits}..."
             try:
-                ctx = await self._ensure_context(headless=True)
-                page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+                _ctx, page = await self._get_page(headless=True)
                 await page.goto("https://www.naukri.com/nlogin/login", wait_until="domcontentloaded", timeout=30000)
                 await asyncio.sleep(1.5)
 
@@ -377,36 +414,49 @@ class NaukriSessionWorker:
                     self.activity = f"Headless Naukri session active ({self.account_name})."
                     return self.status_snapshot()
 
-                email_ok = await self._fill_first_visible(
+                # Switch Naukri login form to Mobile / OTP mode if toggle button is shown
+                for otp_toggle in (
+                    "button:has-text('Use OTP to Login')",
+                    "a:has-text('Use OTP to Login')",
+                    "span:has-text('Use OTP to Login')",
+                    "div:has-text('Use OTP to Login')",
+                    "button:has-text('Login using OTP')",
+                    "a:has-text('Login using OTP')",
+                ):
+                    loc = page.locator(otp_toggle).first
+                    try:
+                        if await loc.count() > 0 and await loc.is_visible():
+                            await loc.click()
+                            await asyncio.sleep(0.8)
+                            break
+                    except Exception:
+                        continue
+
+                mob_ok = await self._fill_first_visible(
                     page,
                     [
-                        "input#usernameField",
-                        "input[placeholder*='Email ID' i]",
-                        "input[placeholder*='Username' i]",
+                        "input[placeholder*='mobile' i]",
+                        "input[name*='mobile' i]",
+                        "input[id*='mobile' i]",
+                        "input[type='tel']",
+                        "input[maxlength='10']",
                         "form input[type='text']",
                     ],
-                    clean_email,
+                    digits,
                 )
-                pass_ok = await self._fill_first_visible(
-                    page,
-                    [
-                        "input#passwordField",
-                        "input[placeholder*='Password' i]",
-                        "input[type='password']",
-                    ],
-                    password,
-                )
-                if not (email_ok and pass_ok):
+                if not mob_ok:
                     self.account_accessible = False
-                    self.last_error = "Could not locate Naukri login form inputs (possible page block or layout change)."
+                    self.last_error = "Could not locate Naukri mobile number input (possible page block or layout change)."
                     self.activity = self.last_error
                     return self.status_snapshot()
 
                 clicked = False
                 for btn_sel in (
+                    "button:has-text('Get OTP')",
+                    "button:has-text('Send OTP')",
+                    "button:has-text('Request OTP')",
                     "button.blue-btn",
                     "button[type='submit']",
-                    "button:has-text('Login')",
                 ):
                     btn = page.locator(btn_sel).first
                     try:
@@ -419,16 +469,16 @@ class NaukriSessionWorker:
                 if not clicked:
                     await page.keyboard.press("Enter")
 
-                await asyncio.sleep(3.5)
+                await asyncio.sleep(2.8)
                 ok, name_guess = await self._inspect_login_state(page)
                 if ok:
                     self.account_accessible = True
                     self.account_name = name_guess
                     self.otp_required = False
-                    self.activity = f"Headless login succeeded ({self.account_name}). Ready to start Naukri search."
+                    self.activity = f"Headless login succeeded ({self.account_name})."
                     return self.status_snapshot()
 
-                body_low = ((await page.inner_text("body"))[:2000] if await page.locator("body").count() else "").lower()
+                body_low = ((await page.inner_text("body"))[:2500] if await page.locator("body").count() else "").lower()
                 has_captcha = any(
                     tok in body_low for tok in ("captcha", "verify you are human", "robot", "access denied")
                 ) or (await page.locator("iframe[src*='captcha' i], iframe[src*='recaptcha' i]").count() > 0)
@@ -439,13 +489,6 @@ class NaukriSessionWorker:
                         "Log in on your browser and paste cookies into 'Import Cookies'."
                     )
                     self.activity = self.last_error
-                    return self.status_snapshot()
-
-                otp_visible = await page.locator("input[placeholder*='OTP' i], input[name*='otp' i], input[type='tel']").count() > 0
-                if otp_visible or "otp" in body_low or "verification code" in body_low:
-                    self.account_accessible = False
-                    self.otp_required = True
-                    self.activity = "Naukri sent an OTP. Enter the OTP below and click 'Submit OTP'."
                     return self.status_snapshot()
 
                 err_msg = ""
@@ -459,18 +502,30 @@ class NaukriSessionWorker:
                     except Exception:
                         continue
 
+                otp_visible = (
+                    await page.locator(
+                        "input[placeholder*='OTP' i], input[name*='otp' i], input[maxlength='1'], input[maxlength='6'], input[type='tel']"
+                    ).count()
+                    > 0
+                )
+                if not err_msg and (otp_visible or any(t in body_low for t in ("otp sent", "enter otp", "resend otp", "verify"))):
+                    self.account_accessible = False
+                    self.otp_required = True
+                    self.activity = f"OTP requested for +91 {digits}. Enter the OTP below and click 'Verify OTP'."
+                    return self.status_snapshot()
+
                 self.account_accessible = False
-                self.last_error = err_msg or "Headless login did not complete. Check credentials or use 'Import Cookies'."
+                self.last_error = err_msg or "Could not trigger Naukri OTP. Try 'Import Cookies' instead."
                 self.activity = self.last_error
             except Exception as exc:
                 self.account_accessible = False
                 self.last_error = str(exc)
-                self.activity = f"Headless Naukri login failed: {exc}"
+                self.activity = f"Naukri OTP request failed: {exc}"
             return self.status_snapshot()
 
     async def submit_otp(self, otp: str) -> dict:
-        """Submit OTP in the active headless Naukri login page."""
-        clean_otp = (otp or "").strip()
+        """Submit mobile OTP in the active headless Naukri login page."""
+        clean_otp = re.sub(r"\s+", "", otp or "")
         if not clean_otp:
             self.last_error = "Enter the OTP code first."
             self.activity = self.last_error
@@ -478,24 +533,46 @@ class NaukriSessionWorker:
 
         async with self._login_lock:
             try:
-                ctx = await self._ensure_context(headless=True)
-                page = ctx.pages[0] if ctx.pages else await ctx.new_page()
-                otp_ok = await self._fill_first_visible(
-                    page,
-                    [
-                        "input[placeholder*='OTP' i]",
-                        "input[name*='otp' i]",
-                        "input[maxlength='6']",
-                        "input[type='tel']",
-                        "input[type='text']",
-                    ],
-                    clean_otp,
-                )
-                if not otp_ok:
-                    self.last_error = "OTP field not found. Click 'Headless Login' again first."
+                _ctx, page = await self._get_page(headless=True)
+
+                # Handle split single-digit OTP boxes (e.g., 4 or 6 separate maxlength=1 inputs)
+                otp_filled = False
+                split_boxes = page.locator("input[maxlength='1']")
+                split_count = await split_boxes.count()
+                visible_boxes = []
+                for idx in range(split_count):
+                    box = split_boxes.nth(idx)
+                    try:
+                        if await box.is_visible():
+                            visible_boxes.append(box)
+                    except Exception:
+                        continue
+
+                if len(visible_boxes) >= len(clean_otp) and len(clean_otp) >= 4:
+                    for ch, box in zip(clean_otp, visible_boxes):
+                        await box.click()
+                        await box.fill(ch)
+                    otp_filled = True
+                else:
+                    otp_filled = await self._fill_first_visible(
+                        page,
+                        [
+                            "input[placeholder*='OTP' i]",
+                            "input[name*='otp' i]",
+                            "input[maxlength='6']",
+                            "input[maxlength='4']",
+                            "input[type='tel']",
+                            "input[type='text']",
+                        ],
+                        clean_otp,
+                    )
+
+                if not otp_filled:
+                    self.last_error = "OTP field not found. Enter your mobile number and click 'Send OTP' first."
                     self.activity = self.last_error
                     return self.status_snapshot()
 
+                clicked = False
                 for btn_sel in (
                     "button:has-text('Verify')",
                     "button:has-text('Submit')",
@@ -506,9 +583,12 @@ class NaukriSessionWorker:
                     try:
                         if await btn.count() > 0 and await btn.is_visible():
                             await btn.click()
+                            clicked = True
                             break
                     except Exception:
                         continue
+                if not clicked:
+                    await page.keyboard.press("Enter")
 
                 await asyncio.sleep(3.0)
                 ok, name_guess = await self._inspect_login_state(page)
@@ -517,10 +597,20 @@ class NaukriSessionWorker:
                     self.account_name = name_guess
                     self.otp_required = False
                     self.last_error = ""
-                    self.activity = f"OTP verified ({self.account_name}). Ready to start Naukri search."
+                    self.activity = f"Mobile OTP verified ({self.account_name}). Ready to start Naukri search."
                 else:
+                    err_msg = ""
+                    for err_sel in ("div.err-msg", "span.err-msg", "div[class*='error' i]", "span[class*='error' i]"):
+                        try:
+                            loc = page.locator(err_sel).first
+                            if await loc.count() > 0 and await loc.is_visible():
+                                err_msg = (await loc.inner_text()).strip()
+                                if err_msg:
+                                    break
+                        except Exception:
+                            continue
                     self.account_accessible = False
-                    self.last_error = "OTP verification did not sign in. Check the code or use 'Import Cookies'."
+                    self.last_error = err_msg or "OTP verification did not sign in. Check the code or use 'Import Cookies'."
                     self.activity = self.last_error
             except Exception as exc:
                 self.last_error = str(exc)
@@ -547,7 +637,12 @@ class NaukriSessionWorker:
             self.last_error = ""
             try:
                 ctx = await self._ensure_context(headless=True)
-                await ctx.add_cookies(cookies)
+                try:
+                    await ctx.add_cookies(cookies)
+                except Exception:
+                    await self._close_context()
+                    ctx = await self._ensure_context(headless=True)
+                    await ctx.add_cookies(cookies)
             except Exception as exc:
                 self.last_error = f"Could not load cookies into browser profile: {exc}"
                 self.activity = self.last_error
@@ -561,8 +656,7 @@ class NaukriSessionWorker:
         async with self._login_lock:
             self.activity = "Testing Naukri account accessibility..."
             try:
-                ctx = await self._ensure_context(headless=use_headless)
-                page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+                _ctx, page = await self._get_page(headless=use_headless)
                 await page.goto("https://www.naukri.com/mnjuser/homepage", wait_until="domcontentloaded", timeout=30000)
                 await asyncio.sleep(2.0)
 
@@ -854,16 +948,25 @@ class NaukriSessionWorker:
         exp_int = max(0, int(round(criteria.experience_years)))
 
         try:
-            ctx = await self._ensure_context(headless=self.headless_mode)
-            page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+            ctx, page = await self._get_page(headless=self.headless_mode)
 
             q_idx = 0
             while not self._stop_event.is_set():
+                if page.is_closed():
+                    ctx, page = await self._get_page(headless=self.headless_mode)
                 kw_query = queries[q_idx % len(queries)]
                 q_idx += 1
 
                 # Perform search through Naukri's real search box first
-                submitted = await self._submit_search_via_ui(page, kw_query, loc_clean, exp_int)
+                try:
+                    submitted = await self._submit_search_via_ui(page, kw_query, loc_clean, exp_int)
+                except Exception as nav_exc:
+                    if "closed" in str(nav_exc).lower():
+                        await self._close_context()
+                        ctx, page = await self._get_page(headless=self.headless_mode)
+                        submitted = await self._submit_search_via_ui(page, kw_query, loc_clean, exp_int)
+                    else:
+                        raise
                 if not submitted or "jobs-in-" not in page.url.lower():
                     fallback_url = build_naukri_search_url(kw_query, loc_clean, exp_int)
                     self.activity = f"Navigating to Naukri search results for '{kw_query}' in '{loc_clean}'..."

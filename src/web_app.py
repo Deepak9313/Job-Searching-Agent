@@ -136,9 +136,8 @@ class SearchRequest(BaseModel):
     email_to: str = ""
 
 
-class NaukriCredentialsRequest(BaseModel):
-    email: str
-    password: str
+class NaukriMobileRequest(BaseModel):
+    mobile: str
 
 
 class NaukriOtpRequest(BaseModel):
@@ -447,7 +446,7 @@ async def dashboard() -> str:
       margin-top: 12px;
       font-weight: 500;
     }}
-    input[type="text"], input[type="number"], input[type="email"], input[type="password"], select, textarea {{
+    input[type="text"], input[type="number"], input[type="email"], input[type="password"], input[type="tel"], select, textarea {{
       width: 100%;
       background: rgba(7, 11, 20, 0.78);
       color: var(--text);
@@ -762,7 +761,7 @@ async def dashboard() -> str:
     }}
     .naukri-cred-grid {{
       display: grid;
-      grid-template-columns: 1fr 1fr auto;
+      grid-template-columns: 1fr auto;
       gap: 8px;
       align-items: center;
     }}
@@ -818,7 +817,7 @@ async def dashboard() -> str:
           <span class="badge badge-paused" id="naukri-auth-pill">LOGIN REQUIRED</span>
           <span class="badge badge-stopped" id="naukri-run-pill">IDLE</span>
         </div>
-        <div id="naukri-activity" style="margin-top:6px; font-size:0.88rem; color:#c7d2fe;">Step 1: Sign in headlessly (works on cloud + phone) or import cookies, Step 2: Start search until Stop.</div>
+        <div id="naukri-activity" style="margin-top:6px; font-size:0.88rem; color:#c7d2fe;">Step 1: Enter Mobile Number &amp; Send OTP (headless) or Import Cookies, Step 2: Verify OTP &amp; Start Search.</div>
         <div class="metric-strip">
           <div class="metric-chip">Pages<strong id="n-pages">0</strong></div>
           <div class="metric-chip">Collected<strong id="n-raw">0</strong></div>
@@ -828,13 +827,12 @@ async def dashboard() -> str:
         </div>
         <div class="naukri-auth-box">
           <div class="naukri-cred-grid">
-            <input type="text" id="naukri-email" placeholder="Naukri Email / Username" autocomplete="username" />
-            <input type="password" id="naukri-password" placeholder="Naukri Password" autocomplete="current-password" />
-            <button class="btn btn-primary" id="naukri-hl-btn" onclick="naukriHeadlessLogin()">Headless Login</button>
+            <input type="tel" id="naukri-mobile" placeholder="10-digit Naukri Mobile Number (e.g. 9876543210)" inputmode="numeric" autocomplete="tel" />
+            <button class="btn btn-primary" id="naukri-hl-btn" onclick="naukriSendOtp()">Send OTP (Headless)</button>
           </div>
           <div id="naukri-otp-row" style="display:none; margin-top:8px; gap:8px; align-items:center; flex-wrap:wrap;">
-            <input type="text" id="naukri-otp" placeholder="Enter Naukri OTP" style="flex:1; min-width:160px;" />
-            <button class="btn btn-success" onclick="naukriSubmitOtp()">Submit OTP</button>
+            <input type="text" id="naukri-otp" placeholder="Enter Naukri OTP" inputmode="numeric" style="flex:1; min-width:160px;" />
+            <button class="btn btn-success" id="naukri-otp-btn" onclick="naukriSubmitOtp()">Verify OTP</button>
           </div>
           <details style="margin-top:9px;">
             <summary style="cursor:pointer; font-size:0.82rem; color:#93c5fd;">Or Import Naukri Browser Cookies (recommended if server IP hits CAPTCHA)</summary>
@@ -1487,28 +1485,28 @@ async def dashboard() -> str:
     refreshNaukriStatus();
     setInterval(refreshNaukriStatus, 2000);
 
-    async function naukriHeadlessLogin() {{
-      const email = document.getElementById('naukri-email').value.trim();
-      const password = document.getElementById('naukri-password').value;
-      if (!email || !password) {{ showMiniToast('Enter Naukri email and password.', 'warn'); return; }}
+    async function naukriSendOtp() {{
+      const mobile = document.getElementById('naukri-mobile').value.trim();
+      if (!mobile) {{ showMiniToast('Enter your 10-digit Naukri mobile number.', 'warn'); return; }}
       const btn = document.getElementById('naukri-hl-btn');
       btn.disabled = true;
-      showMiniToast('Signing into Naukri headlessly...', 'info');
+      showMiniToast('Requesting Naukri OTP headlessly...', 'info');
       try {{
-        const resp = await fetch('/api/naukri/login-headless', {{
+        const resp = await fetch('/api/naukri/send-otp', {{
           method: 'POST',
           headers: {{ 'Content-Type': 'application/json' }},
-          body: JSON.stringify({{ email, password }})
+          body: JSON.stringify({{ mobile }})
         }});
         const data = await resp.json();
         applyNaukriSnapshot(data);
         if (data.account_accessible) {{
-          document.getElementById('naukri-password').value = '';
-          showMiniToast('Headless Naukri login succeeded!', 'success');
+          showMiniToast('Naukri session is already active!', 'success');
         }} else if (data.otp_required) {{
-          showMiniToast('OTP required — check your email/phone and enter OTP.', 'warn');
+          showMiniToast('OTP sent to your mobile — enter it below and click Verify OTP.', 'success');
+          const otpInput = document.getElementById('naukri-otp');
+          if (otpInput) otpInput.focus();
         }} else {{
-          showMiniToast(data.last_error || 'Headless login did not complete.', 'error');
+          showMiniToast(data.last_error || 'Could not send OTP.', 'error');
         }}
       }} finally {{
         btn.disabled = false;
@@ -1518,14 +1516,25 @@ async def dashboard() -> str:
     async function naukriSubmitOtp() {{
       const otp = document.getElementById('naukri-otp').value.trim();
       if (!otp) {{ showMiniToast('Enter the OTP code.', 'warn'); return; }}
-      const resp = await fetch('/api/naukri/submit-otp', {{
-        method: 'POST',
-        headers: {{ 'Content-Type': 'application/json' }},
-        body: JSON.stringify({{ otp }})
-      }});
-      const data = await resp.json();
-      applyNaukriSnapshot(data);
-      showMiniToast(data.account_accessible ? 'OTP verified!' : (data.last_error || 'OTP failed'), data.account_accessible ? 'success' : 'error');
+      const btn = document.getElementById('naukri-otp-btn');
+      if (btn) btn.disabled = true;
+      try {{
+        const resp = await fetch('/api/naukri/submit-otp', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{ otp }})
+        }});
+        const data = await resp.json();
+        applyNaukriSnapshot(data);
+        if (data.account_accessible) {{
+          document.getElementById('naukri-otp').value = '';
+          showMiniToast('Mobile OTP verified! Ready to start Naukri search.', 'success');
+        }} else {{
+          showMiniToast(data.last_error || 'OTP failed', 'error');
+        }}
+      }} finally {{
+        if (btn) btn.disabled = false;
+      }}
     }}
 
     async function naukriImportCookies() {{
@@ -1843,9 +1852,9 @@ async def api_naukri_open_login() -> JSONResponse:
         raise HTTPException(status_code=500, detail=str(exc))
 
 
-@app.post("/api/naukri/login-headless")
-async def api_naukri_login_headless(req: NaukriCredentialsRequest) -> JSONResponse:
-    return JSONResponse(await naukri_worker.login_with_credentials(req.email, req.password))
+@app.post("/api/naukri/send-otp")
+async def api_naukri_send_otp(req: NaukriMobileRequest) -> JSONResponse:
+    return JSONResponse(await naukri_worker.request_mobile_otp(req.mobile))
 
 
 @app.post("/api/naukri/submit-otp")

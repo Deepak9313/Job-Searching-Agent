@@ -147,3 +147,80 @@ def test_optional_app_password_gate(monkeypatch):
     good_login = client.post("/login", data={"password": "secret123"}, follow_redirects=False)
     assert good_login.status_code == 303
     assert client.get("/api/daemon/status").status_code == 200
+
+
+def test_naukri_reopens_browser_if_context_was_closed(tmp_path: Path):
+    import asyncio
+
+    db = JobDatabase(tmp_path / "closed_ctx.db")
+    worker = NaukriSessionWorker(db=db, output_dir=tmp_path / "out")
+
+    class _FakePage:
+        def __init__(self):
+            self.closed = False
+
+        def is_closed(self):
+            return self.closed
+
+    class _ClosedContext:
+        def __init__(self):
+            self.pages = []
+            self.browser = None
+
+        async def new_page(self):
+            raise RuntimeError("Target page, context or browser has been closed")
+
+        async def close(self):
+            pass
+
+    class _FreshContext:
+        def __init__(self):
+            self.pages = []
+            self.browser = None
+
+        async def new_page(self):
+            return _FakePage()
+
+        async def close(self):
+            pass
+
+    calls = {"count": 0}
+
+    async def fake_ensure_context(headless=None):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            worker._context = _ClosedContext()
+            return worker._context
+        worker._context = _FreshContext()
+        return worker._context
+
+    worker._ensure_context = fake_ensure_context  # type: ignore[method-assign]
+
+    async def _run():
+        ctx, page = await worker._get_page(headless=False)
+        assert isinstance(ctx, _FreshContext)
+        assert not page.is_closed()
+        assert calls["count"] == 2
+
+    asyncio.run(_run())
+
+
+def test_naukri_mobile_normalization_and_validation(tmp_path: Path):
+    import src.web_app as web_app
+
+    assert NaukriSessionWorker.normalize_mobile_number("+91 98765-43210") == "9876543210"
+    assert NaukriSessionWorker.normalize_mobile_number("09876543210") == "9876543210"
+    assert NaukriSessionWorker.normalize_mobile_number("12345") == ""
+
+    db = JobDatabase(tmp_path / "mobile_otp.db")
+    worker = NaukriSessionWorker(db=db, output_dir=tmp_path / "out")
+    old_worker = web_app.naukri_worker
+    web_app.naukri_worker = worker
+    try:
+        client = TestClient(app)
+        resp = client.post("/api/naukri/send-otp", json={"mobile": "123"})
+        assert resp.status_code == 200
+        assert "10-digit" in resp.json()["last_error"]
+        assert resp.json()["otp_required"] is False
+    finally:
+        web_app.naukri_worker = old_worker
