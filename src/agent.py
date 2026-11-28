@@ -11,12 +11,14 @@ from src.company_discovery import discover_companies_from_jobs, run_discovery_ba
 from src.company_registry import DEFAULT_COMPANIES_CSV
 from src.crawlers.aggregators import crawl_aggregators
 from src.crawlers.ats_crawlers import crawl_company_career_pages
+from src.crawlers.base import MAX_JOB_AGE_DAYS, is_job_within_max_age
 from src.crawlers.linkedin_crawler import crawl_linkedin
 from src.crawlers.naukri_crawler import crawl_naukri
 from src.database import DEFAULT_DB_PATH, JobDatabase
 from src.email_notifier import send_excel_report
 from src.excel_exporter import export_jobs_to_excel
 from src.filter_and_rank import partition_and_rank_jobs
+from src.hr_database import HRDatabase
 from src.models import JobListing, SearchCriteria, SourceStatus
 from src.resume_parser import parse_resume
 
@@ -100,6 +102,7 @@ def _serialize_result(
                 "matched_skills": j.matched_skills,
                 "description": (j.description or "")[:240],
                 "posted_raw": j.posted_raw,
+                "hr_contact": j.hr_contact,
             }
             for j in ranked_jobs[:100]
         ],
@@ -122,7 +125,7 @@ def export_from_sqlite(
         parsed = parse_resume(criteria.resume_path, extra_skills=criteria.keywords)
         criteria.resume_skills = parsed["skills"]
 
-    db_jobs = database.query_jobs(max_age_days=45, limit=10000)
+    db_jobs = database.query_jobs(max_age_days=MAX_JOB_AGE_DAYS, limit=10000)
     stats = database.get_stats()
     ranked_jobs, unmatched_jobs = partition_and_rank_jobs(db_jobs, criteria)
 
@@ -172,11 +175,13 @@ async def run_job_search(
     progress_cb: Optional[Callable[[str], None]] = None,
     event_cb: Optional[Callable[[dict], None]] = None,
     db: JobDatabase | None = None,
+    hr_db: HRDatabase | None = None,
     run_company_discovery: bool = False,
 ) -> dict:
     """Execute multi-source India job crawl, persist companies/jobs in SQLite, and export Excel."""
     load_env_file()
     database = db or JobDatabase(DEFAULT_DB_PATH)
+    hr_database = hr_db or HRDatabase(database.db_path.parent / "hr_contacts.db")
     database.seed_from_csv(companies_csv or DEFAULT_COMPANIES_CSV)
 
     if run_company_discovery:
@@ -281,6 +286,9 @@ async def run_job_search(
             live_jobs.extend(jobs_part)
             statuses.append(status_part)
 
+    # Drop stale postings (> 1.5 months / 45 days) before saving or combining
+    live_jobs = [j for j in live_jobs if is_job_within_max_age(j.posted_at, max_age_days=MAX_JOB_AGE_DAYS)]
+
     # Persist newly crawled jobs & auto-discover new companies into SQLite
     if live_jobs:
         notify(
@@ -290,6 +298,9 @@ async def run_job_search(
             source_counts=dict(source_counts),
         )
         database.upsert_jobs(live_jobs)
+        hr_candidates = [j for j in live_jobs if j.hr_contact or "naukri" in (j.source or "").lower()]
+        if hr_candidates:
+            hr_database.upsert_hr_from_jobs(hr_candidates, search_keywords=criteria.keywords)
         try:
             added_comps = await discover_companies_from_jobs(database, live_jobs, max_probe=20)
             if added_comps:
@@ -310,7 +321,7 @@ async def run_job_search(
             pass
 
     # Combine with continuously crawled background jobs from SQLite
-    db_jobs = database.query_jobs(max_age_days=45, limit=10000)
+    db_jobs = database.query_jobs(max_age_days=MAX_JOB_AGE_DAYS, limit=10000)
     source_counts["SQLite Index"] = len(db_jobs)
     combined_raw = live_jobs + db_jobs
     statuses.append(

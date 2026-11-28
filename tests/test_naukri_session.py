@@ -5,7 +5,12 @@ from openpyxl import load_workbook
 
 from src.database import JobDatabase
 from src.models import JobListing, SearchCriteria
-from src.naukri_session_worker import NaukriSessionWorker, build_naukri_search_url, parse_naukri_dom_html
+from src.naukri_session_worker import (
+    NaukriSessionWorker,
+    build_naukri_search_url,
+    parse_cookie_input,
+    parse_naukri_dom_html,
+)
 from src.web_app import app
 
 
@@ -91,3 +96,54 @@ def test_naukri_api_requires_login_check(tmp_path: Path, monkeypatch):
     # Starting search before verifying login must reject cleanly
     res = client.post("/api/naukri/start", json={"keywords": "Python", "location": "Gurugram", "experience_years": 3})
     assert res.status_code == 400
+
+
+def test_parse_naukri_dom_skips_jobs_older_than_45_days():
+    html = """
+    <div class="srp-jobtuple-wrapper">
+      <a class="title" href="https://www.naukri.com/job-fresh">Fresh Python Dev</a>
+      <a class="comp-name">FreshCo</a>
+      <span class="locWdth">Gurugram</span>
+      <span class="job-post-day">30+ Days Ago</span>
+    </div>
+    <div class="srp-jobtuple-wrapper">
+      <a class="title" href="https://www.naukri.com/job-stale">Stale Python Dev</a>
+      <a class="comp-name">OldCo</a>
+      <span class="locWdth">Gurugram</span>
+      <span class="job-post-day">2 Months Ago</span>
+    </div>
+    """
+    jobs = parse_naukri_dom_html(html)
+    assert len(jobs) == 1
+    assert jobs[0].title == "Fresh Python Dev"
+
+
+def test_parse_cookie_input_json_and_header():
+    header_cookies = parse_cookie_input("Cookie: nauk_at=abc123; MYNAUKRI=xyz")
+    assert len(header_cookies) == 2
+    assert header_cookies[0]["name"] == "nauk_at"
+    assert header_cookies[0]["value"] == "abc123"
+    assert header_cookies[0]["domain"] == ".naukri.com"
+
+    json_cookies = parse_cookie_input('[{"name": "nauk_at", "value": "tok", "domain": ".naukri.com", "sameSite": "lax"}]')
+    assert len(json_cookies) == 1
+    assert json_cookies[0]["sameSite"] == "Lax"
+
+
+def test_optional_app_password_gate(monkeypatch):
+    monkeypatch.setenv("APP_PASSWORD", "secret123")
+    client = TestClient(app)
+
+    home = client.get("/", follow_redirects=False)
+    assert home.status_code == 303
+    assert home.headers["location"] == "/login"
+
+    api_resp = client.get("/api/daemon/status")
+    assert api_resp.status_code == 401
+
+    bad_login = client.post("/login", data={"password": "wrong"}, follow_redirects=False)
+    assert bad_login.status_code == 401
+
+    good_login = client.post("/login", data={"password": "secret123"}, follow_redirects=False)
+    assert good_login.status_code == 303
+    assert client.get("/api/daemon/status").status_code == 200

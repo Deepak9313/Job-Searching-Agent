@@ -10,6 +10,7 @@ from typing import Iterable, Optional
 from urllib.parse import urlparse
 
 from src.company_registry import DEFAULT_COMPANIES_CSV, detect_ats_from_url, load_companies
+from src.crawlers.base import MAX_JOB_AGE_DAYS, is_job_within_max_age
 from src.models import CompanyEntry, JobListing
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -97,6 +98,7 @@ class JobDatabase:
                     posted_raw TEXT DEFAULT '',
                     salary TEXT DEFAULT '',
                     skills_json TEXT DEFAULT '[]',
+                    hr_contact TEXT DEFAULT '',
                     first_seen_at TEXT NOT NULL,
                     last_seen_at TEXT NOT NULL
                 );
@@ -110,6 +112,24 @@ class JobDatabase:
                 );
                 """
             )
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+            if "hr_contact" not in cols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN hr_contact TEXT DEFAULT ''")
+        self.prune_old_jobs(max_age_days=MAX_JOB_AGE_DAYS)
+
+    def prune_old_jobs(self, max_age_days: int = MAX_JOB_AGE_DAYS) -> int:
+        """Delete any stored job postings older than max_age_days (default 45 days / 1.5 months)."""
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=max_age_days)).isoformat()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                DELETE FROM jobs
+                WHERE (posted_at IS NOT NULL AND posted_at < ?)
+                   OR last_seen_at < ?
+                """,
+                (cutoff, cutoff),
+            )
+            return int(cur.rowcount or 0)
 
     def seed_from_csv(self, csv_path: str | Path | None = None) -> int:
         """Seed initial company list from CSV without overwriting discovered entries."""
@@ -252,20 +272,24 @@ class JobDatabase:
                 (now_iso, jobs_found, status, company_id),
             )
 
-    def upsert_jobs(self, jobs: Iterable[JobListing]) -> int:
-        """Insert or update jobs in SQLite, preserving higher-priority source and freshest posted date."""
-        now_iso = _utc_now_iso()
+    def upsert_jobs(self, jobs: Iterable[JobListing], max_age_days: int = MAX_JOB_AGE_DAYS) -> int:
+        """Insert or update fresh jobs in SQLite, skipping openings older than max_age_days."""
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
         stored = 0
+        self.prune_old_jobs(max_age_days=max_age_days)
         with self._lock, self._connect() as conn:
             for job in jobs:
                 dedup_key = normalize_job_dedup_key(job.company, job.title)
                 if not dedup_key or not job.title or not job.apply_link:
                     continue
+                if not is_job_within_max_age(job.posted_at, max_age_days=max_age_days, now=now_dt):
+                    continue
                 posted_iso = job.posted_at.astimezone(timezone.utc).isoformat() if job.posted_at else None
                 skills_json = json.dumps(job.skills_found or [])
 
                 existing = conn.execute(
-                    "SELECT source, posted_at, description FROM jobs WHERE dedup_key = ?",
+                    "SELECT source, posted_at, description, hr_contact FROM jobs WHERE dedup_key = ?",
                     (dedup_key,),
                 ).fetchone()
 
@@ -275,8 +299,8 @@ class JobDatabase:
                         INSERT INTO jobs (
                             dedup_key, title, designation, company_name, apply_link, source,
                             location, description, experience_text, min_exp, max_exp,
-                            posted_at, posted_raw, salary, skills_json, first_seen_at, last_seen_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            posted_at, posted_raw, salary, skills_json, hr_contact, first_seen_at, last_seen_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             dedup_key,
@@ -294,6 +318,7 @@ class JobDatabase:
                             job.posted_raw or "",
                             job.salary or "",
                             skills_json,
+                            job.hr_contact or "",
                             now_iso,
                             now_iso,
                         ),
@@ -313,6 +338,7 @@ class JobDatabase:
                                 posted_at = COALESCE(?, posted_at),
                                 posted_raw = COALESCE(NULLIF(?, ''), posted_raw),
                                 skills_json = ?,
+                                hr_contact = COALESCE(NULLIF(?, ''), hr_contact),
                                 last_seen_at = ?
                             WHERE dedup_key = ?
                             """,
@@ -327,32 +353,40 @@ class JobDatabase:
                                 posted_iso,
                                 job.posted_raw or "",
                                 skills_json,
+                                job.hr_contact or "",
                                 now_iso,
                                 dedup_key,
                             ),
                         )
                     else:
                         conn.execute(
-                            "UPDATE jobs SET last_seen_at = ? WHERE dedup_key = ?",
-                            (now_iso, dedup_key),
+                            """
+                            UPDATE jobs
+                            SET hr_contact = COALESCE(NULLIF(?, ''), hr_contact),
+                                last_seen_at = ?
+                            WHERE dedup_key = ?
+                            """,
+                            (job.hr_contact or "", now_iso, dedup_key),
                         )
         return stored
 
-    def query_jobs(self, max_age_days: int = 45, limit: int = 5000) -> list[JobListing]:
-        """Load indexed India jobs from SQLite sorted freshest to oldest."""
+    def query_jobs(self, max_age_days: int = MAX_JOB_AGE_DAYS, limit: int = 5000) -> list[JobListing]:
+        """Load indexed India jobs from SQLite sorted freshest to oldest (excluding jobs > max_age_days old)."""
+        self.prune_old_jobs(max_age_days=max_age_days)
         cutoff = (datetime.now(timezone.utc) - timedelta(days=max_age_days)).isoformat()
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 """
                 SELECT title, designation, company_name, apply_link, source, location,
                        description, experience_text, min_exp, max_exp,
-                       posted_at, posted_raw, salary, skills_json, last_seen_at
+                       posted_at, posted_raw, salary, skills_json, hr_contact, last_seen_at
                 FROM jobs
                 WHERE last_seen_at >= ?
+                  AND (posted_at IS NULL OR posted_at >= ?)
                 ORDER BY COALESCE(posted_at, last_seen_at) DESC
                 LIMIT ?
                 """,
-                (cutoff, limit),
+                (cutoff, cutoff, limit),
             ).fetchall()
 
         results: list[JobListing] = []
@@ -386,6 +420,7 @@ class JobDatabase:
                     posted_raw=r["posted_raw"] or "",
                     salary=r["salary"] or "",
                     skills_found=skills,
+                    hr_contact=r["hr_contact"] or "",
                 )
             )
         return results

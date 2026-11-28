@@ -16,6 +16,23 @@ DEFAULT_HEADERS = {
     "Accept-Language": "en-IN,en;q=0.9",
 }
 
+MAX_JOB_AGE_DAYS = 45  # 1.5 months
+
+
+def is_job_within_max_age(
+    posted_at: Optional[datetime],
+    max_age_days: int = MAX_JOB_AGE_DAYS,
+    now: Optional[datetime] = None,
+) -> bool:
+    """Return False if posted_at is known and older than max_age_days (default 45 days / 1.5 months)."""
+    if posted_at is None:
+        return True
+    ref = now or datetime.now(timezone.utc)
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=timezone.utc)
+    dt = posted_at if posted_at.tzinfo else posted_at.replace(tzinfo=timezone.utc)
+    return (ref - dt.astimezone(timezone.utc)) <= timedelta(days=max_age_days)
+
 
 def strip_html(raw: str, max_len: int = 1200) -> str:
     """Convert HTML snippet to clean plain text."""
@@ -59,9 +76,9 @@ def parse_posted_datetime(value: str | int | float | None, now: datetime | None 
     if "yesterday" in low:
         return ref - timedelta(days=1)
 
-    rel = re.search(r"(\d+)\s*\+?\s*(minute|min|hour|hr|day|week|wk|month|mo)s?\s*(?:ago)?", low)
+    rel = re.search(r"(\d+(?:\.\d+)?)\s*\+?\s*(minute|min|hour|hr|day|week|wk|month|mo)s?\s*(?:ago)?", low)
     if rel:
-        amount = int(rel.group(1))
+        amount = float(rel.group(1))
         unit = rel.group(2)
         if unit in {"minute", "min"}:
             return ref - timedelta(minutes=amount)
@@ -72,7 +89,7 @@ def parse_posted_datetime(value: str | int | float | None, now: datetime | None 
         if unit in {"week", "wk"}:
             return ref - timedelta(weeks=amount)
         if unit in {"month", "mo"}:
-            return ref - timedelta(days=amount * 30)
+            return ref - timedelta(days=amount * 30.0)
 
     try:
         dt = dateutil_parser.parse(text, fuzzy=True)

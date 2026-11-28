@@ -8,7 +8,15 @@ from urllib.parse import quote_plus
 import httpx
 from bs4 import BeautifulSoup
 
-from src.crawlers.base import DEFAULT_HEADERS, parse_experience_range, parse_posted_datetime, strip_html
+from src.crawlers.base import (
+    DEFAULT_HEADERS,
+    MAX_JOB_AGE_DAYS,
+    is_job_within_max_age,
+    parse_experience_range,
+    parse_posted_datetime,
+    strip_html,
+)
+from src.hr_extractor import extract_hr_contacts
 from src.india_geo import is_india_job
 from src.models import JobListing, SourceStatus
 
@@ -58,7 +66,10 @@ def _parse_naukri_json(payload: dict) -> list[JobListing]:
 
         posted_raw = str(item.get("footerPlaceholderLabel") or item.get("createdDate") or "")
         posted_at = parse_posted_datetime(item.get("createdDate") or posted_raw)
+        if not is_job_within_max_age(posted_at, max_age_days=MAX_JOB_AGE_DAYS):
+            continue
         min_e, max_e, parsed_exp_lbl = parse_experience_range(exp_text)
+        hr_info = extract_hr_contacts(desc)
 
         jobs.append(
             JobListing(
@@ -76,6 +87,7 @@ def _parse_naukri_json(payload: dict) -> list[JobListing]:
                 posted_raw=posted_raw,
                 salary=salary,
                 skills_found=tags,
+                hr_contact=str(hr_info["contact_summary"]),
             )
         )
     return jobs

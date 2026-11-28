@@ -1,9 +1,10 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import asyncio
 
 from src.agent import export_from_sqlite
 from src.background_worker import BackgroundCrawlerDaemon
+from src.crawlers.base import is_job_within_max_age, parse_posted_datetime
 from src.database import JobDatabase
 from src.models import CompanyEntry, JobListing, SearchCriteria
 
@@ -77,3 +78,38 @@ def test_daemon_start_pause_resume_stop(tmp_path: Path):
         assert daemon.state == "stopped"
 
     asyncio.run(_run())
+
+
+def test_sqlite_rejects_and_prunes_jobs_older_than_45_days(tmp_path: Path):
+    now = datetime.now(timezone.utc)
+    db = JobDatabase(tmp_path / "age.db")
+
+    stored = db.upsert_jobs(
+        [
+            JobListing(
+                title="Fresh Python Dev",
+                company="FreshCo",
+                apply_link="https://example.com/fresh",
+                source="Career Page (Greenhouse)",
+                location="Bengaluru, India",
+                posted_at=now - timedelta(days=44),
+                posted_raw="44 days ago",
+            ),
+            JobListing(
+                title="Stale Python Dev",
+                company="OldCo",
+                apply_link="https://example.com/stale",
+                source="Career Page (Greenhouse)",
+                location="Bengaluru, India",
+                posted_at=now - timedelta(days=46),
+                posted_raw="46 days ago",
+            ),
+        ]
+    )
+    assert stored == 1
+    queried = db.query_jobs()
+    assert len(queried) == 1
+    assert queried[0].company == "FreshCo"
+
+    assert is_job_within_max_age(parse_posted_datetime("1.5 months ago", now=now), now=now) is True
+    assert is_job_within_max_age(parse_posted_datetime("2 months ago", now=now), now=now) is False
