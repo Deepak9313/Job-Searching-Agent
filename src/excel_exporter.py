@@ -46,6 +46,10 @@ def _write_jobs_sheet(
     ]
     if include_reason_col:
         headers.append("Filter Reason")
+<<<<<<< HEAD
+=======
+    headers.append("HR Email / Contact")
+>>>>>>> main
 
     header_fill = PatternFill(start_color=header_color, end_color=header_color, fill_type="solid")
     header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
@@ -96,6 +100,10 @@ def _write_jobs_sheet(
         ]
         if include_reason_col:
             row_values.append(reason or "Unmatched")
+<<<<<<< HEAD
+=======
+        row_values.append(job.hr_contact or "-")
+>>>>>>> main
 
         ws.append(row_values)
         ws.row_dimensions[row_num].height = 46
@@ -125,6 +133,10 @@ def _write_jobs_sheet(
     col_widths = [6, 30, 26, 22, 52, 42, 22, 14, 28, 12, 22, 20]
     if include_reason_col:
         col_widths.append(30)
+<<<<<<< HEAD
+=======
+    col_widths.append(34)
+>>>>>>> main
     for col_idx, width in enumerate(col_widths, start=1):
         ws.column_dimensions[get_column_letter(col_idx)].width = width
 
@@ -210,3 +222,135 @@ def export_jobs_to_excel(
     latest_file = out_path / latest_filename
     shutil.copyfile(target_file, latest_file)
     return target_file
+<<<<<<< HEAD
+=======
+
+
+def export_hr_contacts_to_excel(
+    hr_rows: list[dict],
+    output_dir: str | Path = "output",
+    latest_filename: str = "latest_naukri_hr_contacts.xlsx",
+) -> Path:
+    """Export stored HR emails/contacts and hiring profile flags into a formatted Excel workbook."""
+    out_path = Path(output_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    now_ist = datetime.now(IST)
+    target_file = out_path / f"hr_contacts_{now_ist.strftime('%Y-%m-%d_%H%M%S')}.xlsx"
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "HR Contacts"
+
+    headers = [
+        "#",
+        "HR Name",
+        "HR Email",
+        "Phone / Contact",
+        "Company Name",
+        "Hiring Profile (Flag)",
+        "Job Title",
+        "Location",
+        "Source",
+        "Job Apply Link",
+        "Last Seen (IST)",
+    ]
+    header_fill = PatternFill(start_color="1E3A5F", end_color="1E3A5F", fill_type="solid")
+    header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    alt_fill = PatternFill(start_color="F5F8FC", end_color="F5F8FC", fill_type="solid")
+    link_font = Font(name="Calibri", size=10, color="0563C1", underline="single")
+    body_font = Font(name="Calibri", size=10, color="1F2937")
+    bold_font = Font(name="Calibri", size=10, bold=True, color="111827")
+    thin_side = Side(style="thin", color="D1D5DB")
+    cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+    ws.append(headers)
+    ws.row_dimensions[1].height = 28
+    for col_idx in range(1, len(headers) + 1):
+        cell = ws.cell(row=1, column=col_idx)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.border = cell_border
+
+    profile_counts: dict[str, int] = {}
+    for idx, row in enumerate(hr_rows, start=1):
+        row_num = idx + 1
+        apply_url = _safe_url(str(row.get("apply_link") or ""))
+        profile_flag = str(row.get("hiring_profile") or "General Hiring")
+        for p in profile_flag.split(","):
+            p_clean = p.strip()
+            if p_clean:
+                profile_counts[p_clean] = profile_counts.get(p_clean, 0) + 1
+
+        last_seen_raw = str(row.get("last_seen_at") or "")
+        last_seen_disp = last_seen_raw
+        if last_seen_raw:
+            try:
+                dt = datetime.fromisoformat(last_seen_raw)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                last_seen_disp = dt.astimezone(IST).strftime("%Y-%m-%d %H:%M IST")
+            except ValueError:
+                pass
+
+        ws.append(
+            [
+                idx,
+                row.get("hr_name") or "-",
+                row.get("email") or "-",
+                row.get("phone") or "-",
+                row.get("company_name") or "-",
+                profile_flag,
+                row.get("job_title") or "-",
+                row.get("location") or "India",
+                row.get("source") or "Naukri.com",
+                apply_url or "-",
+                last_seen_disp or "-",
+            ]
+        )
+        ws.row_dimensions[row_num].height = 32
+        use_alt = idx % 2 == 0
+        for col_idx in range(1, len(headers) + 1):
+            cell = ws.cell(row=row_num, column=col_idx)
+            cell.border = cell_border
+            if use_alt:
+                cell.fill = alt_fill
+            if col_idx == 1:
+                cell.font = body_font
+                cell.alignment = Alignment(horizontal="center", vertical="top")
+            elif col_idx in {5, 6}:
+                cell.font = bold_font
+                cell.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
+            elif col_idx == 10 and apply_url:
+                cell.hyperlink = apply_url
+                cell.value = apply_url
+                cell.font = link_font
+                cell.alignment = Alignment(horizontal="left", vertical="top", wrap_text=False)
+            else:
+                cell.font = body_font
+                cell.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
+
+    widths = [6, 22, 30, 18, 24, 28, 30, 18, 22, 40, 20]
+    for col_idx, width in enumerate(widths, start=1):
+        ws.column_dimensions[get_column_letter(col_idx)].width = width
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{max(1, len(hr_rows) + 1)}"
+
+    # Sheet 2: Summary grouped by Hiring Profile Flag
+    summary_ws = wb.create_sheet(title="Hiring Profile Summary")
+    for c_idx, title in enumerate(["Hiring Profile (Flag)", "HR Contacts Count"], start=1):
+        cell = summary_ws.cell(row=1, column=c_idx, value=title)
+        cell.fill = header_fill
+        cell.font = header_font
+    for r_idx, (prof, cnt) in enumerate(sorted(profile_counts.items(), key=lambda x: (-x[1], x[0])), start=2):
+        summary_ws.cell(row=r_idx, column=1, value=prof).font = bold_font
+        summary_ws.cell(row=r_idx, column=2, value=cnt).font = body_font
+    summary_ws.column_dimensions["A"].width = 36
+    summary_ws.column_dimensions["B"].width = 22
+
+    wb.save(target_file)
+    latest_file = out_path / latest_filename
+    shutil.copyfile(target_file, latest_file)
+    return target_file
+>>>>>>> main

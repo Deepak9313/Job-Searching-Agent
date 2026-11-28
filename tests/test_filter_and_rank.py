@@ -68,3 +68,35 @@ def test_filter_india_only_and_sort_fresh_to_old():
     assert len(unmatched) == 1
     assert unmatched[0][0].company == "USCorp"
     assert "Non-India" in unmatched[0][1]
+<<<<<<< HEAD
+=======
+
+
+def test_filter_excludes_jobs_older_than_45_days():
+    now = datetime.now(timezone.utc)
+    criteria = SearchCriteria(keywords=["Python"], location="Bengaluru", experience_years=3.0)
+    jobs = [
+        JobListing(
+            title="Python Engineer",
+            company="FreshTech",
+            apply_link="https://example.com/fresh",
+            source="Career Page (Greenhouse)",
+            location="Bengaluru, India",
+            description="Python role",
+            posted_at=now - timedelta(days=10),
+        ),
+        JobListing(
+            title="Python Engineer",
+            company="OldTech",
+            apply_link="https://example.com/old",
+            source="Career Page (Greenhouse)",
+            location="Bengaluru, India",
+            description="Python role",
+            posted_at=now - timedelta(days=47),
+        ),
+    ]
+    matched, unmatched = partition_and_rank_jobs(jobs, criteria)
+    assert len(matched) == 1
+    assert matched[0].company == "FreshTech"
+    assert len(unmatched) == 0
+>>>>>>> main

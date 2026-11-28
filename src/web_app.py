@@ -3,18 +3,33 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+<<<<<<< HEAD
+=======
+import hashlib
+import hmac
+import os
+>>>>>>> main
 from pathlib import Path
 import shutil
 import time
 
+<<<<<<< HEAD
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+=======
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+>>>>>>> main
 from pydantic import BaseModel
 
 from src.agent import (
     BASE_DIR,
     DEFAULT_OUTPUT_DIR,
     export_from_sqlite,
+<<<<<<< HEAD
+=======
+    load_env_file,
+>>>>>>> main
     load_profile,
     run_job_search,
     save_profile,
@@ -26,10 +41,16 @@ from src.company_registry import (
     parse_uploaded_company_file,
 )
 from src.database import DEFAULT_DB_PATH, JobDatabase
+<<<<<<< HEAD
+=======
+from src.excel_exporter import export_hr_contacts_to_excel
+from src.hr_database import DEFAULT_HR_DB_PATH, HRDatabase
+>>>>>>> main
 from src.models import CompanyEntry, SearchCriteria
 from src.naukri_session_worker import NaukriSessionWorker
 from src.resume_parser import parse_resume
 
+<<<<<<< HEAD
 IST = timezone(timedelta(hours=5, minutes=30))
 
 db = JobDatabase(DEFAULT_DB_PATH)
@@ -38,6 +59,42 @@ naukri_worker = NaukriSessionWorker(db=db, output_dir=DEFAULT_OUTPUT_DIR)
 
 RESUME_DIR = BASE_DIR / "data" / "resumes"
 RESUME_DIR.mkdir(parents=True, exist_ok=True)
+=======
+load_env_file()
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+db = JobDatabase(DEFAULT_DB_PATH)
+hr_db = HRDatabase(DEFAULT_HR_DB_PATH)
+daemon = BackgroundCrawlerDaemon(
+    db=db,
+    batch_size=int(os.getenv("DAEMON_BATCH_SIZE", "25") or 25),
+    max_concurrency=int(os.getenv("DAEMON_MAX_CONCURRENCY", "25") or 25),
+)
+naukri_worker = NaukriSessionWorker(db=db, hr_db=hr_db, output_dir=DEFAULT_OUTPUT_DIR)
+
+RESUME_DIR = BASE_DIR / "data" / "resumes"
+RESUME_DIR.mkdir(parents=True, exist_ok=True)
+SESSION_COOKIE_NAME = "ijha_session"
+
+
+def _get_app_password() -> str:
+    return os.getenv("APP_PASSWORD", "").strip()
+
+
+def _session_token(password: str) -> str:
+    secret = os.getenv("APP_SECRET", password).encode("utf-8")
+    return hmac.new(secret, f"ijha:{password}".encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _is_authenticated(request: Request) -> bool:
+    pwd = _get_app_password()
+    if not pwd:
+        return True
+    token = request.cookies.get(SESSION_COOKIE_NAME, "")
+    expected = _session_token(pwd)
+    return bool(token) and hmac.compare_digest(token, expected)
+>>>>>>> main
 
 _RUN_STATE: dict = {
     "running": False,
@@ -58,8 +115,15 @@ _RUN_STATE: dict = {
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+<<<<<<< HEAD
     db.seed_from_csv(DEFAULT_COMPANIES_CSV)
     if db.get_state("daemon_paused", "false") != "true":
+=======
+    load_env_file()
+    db.seed_from_csv(DEFAULT_COMPANIES_CSV)
+    autostart = os.getenv("DAEMON_AUTOSTART", "true").strip().lower() not in {"0", "false", "no"}
+    if autostart and db.get_state("daemon_paused", "false") != "true":
+>>>>>>> main
         daemon.start()
     else:
         daemon.state = "paused"
@@ -71,7 +135,23 @@ async def lifespan(_app: FastAPI):
         await naukri_worker.shutdown()
 
 
+<<<<<<< HEAD
 app = FastAPI(title="India Job Hunting Agent", version="2.1.0", lifespan=lifespan)
+=======
+app = FastAPI(title="India Job Hunting Agent", version="2.2.0", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def _optional_password_gate(request: Request, call_next):
+    pwd = _get_app_password()
+    if pwd:
+        path = request.url.path
+        if path not in {"/login", "/logout", "/healthz"} and not _is_authenticated(request):
+            if path.startswith("/api/"):
+                return JSONResponse({"detail": "Authentication required. Please log in."}, status_code=401)
+            return RedirectResponse(url="/login", status_code=303)
+    return await call_next(request)
+>>>>>>> main
 
 
 class SearchRequest(BaseModel):
@@ -90,6 +170,109 @@ class SearchRequest(BaseModel):
     email_to: str = ""
 
 
+<<<<<<< HEAD
+=======
+class NaukriMobileRequest(BaseModel):
+    mobile: str
+
+
+class NaukriOtpRequest(BaseModel):
+    otp: str
+
+
+class NaukriCookiesRequest(BaseModel):
+    cookies: str
+
+
+def _render_login_html(error_msg: str = "") -> str:
+    err_html = (
+        f'<div style="background:rgba(239,68,68,0.16);border:1px solid rgba(239,68,68,0.45);'
+        f'color:#fca5a5;padding:10px 12px;border-radius:10px;margin-bottom:14px;font-size:0.86rem;">{error_msg}</div>'
+        if error_msg
+        else ""
+    )
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Login — India Job Hunting Agent</title>
+  <style>
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 18px;
+      font-family: 'Inter', 'Segoe UI', system-ui, sans-serif;
+      background: radial-gradient(circle at 20% 20%, rgba(56, 189, 248, 0.16), transparent 40%), #070b14;
+      color: #f8fafc;
+    }}
+    .box {{
+      width: 100%; max-width: 400px; background: rgba(17, 25, 43, 0.92);
+      border: 1px solid rgba(148, 163, 184, 0.2); border-radius: 16px; padding: 26px 22px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+    }}
+    h1 {{ margin: 0 0 6px; font-size: 1.35rem; }}
+    p {{ margin: 0 0 18px; color: #94a3b8; font-size: 0.88rem; }}
+    input {{
+      width: 100%; padding: 11px 13px; border-radius: 10px; border: 1px solid rgba(148,163,184,0.22);
+      background: rgba(7,11,20,0.85); color: #f8fafc; font-size: 0.96rem; margin-bottom: 14px; outline: none;
+    }}
+    input:focus {{ border-color: #38bdf8; }}
+    button {{
+      width: 100%; padding: 11px 16px; border: none; border-radius: 10px; font-size: 0.95rem; font-weight: 600;
+      color: #fff; background: linear-gradient(135deg, #0284c7, #4f46e5); cursor: pointer;
+    }}
+  </style>
+</head>
+<body>
+  <form class="box" method="post" action="/login">
+    <h1>India Job Hunting Agent</h1>
+    <p>Enter your dashboard password to continue.</p>
+    {err_html}
+    <input type="password" name="password" placeholder="Dashboard Password" autofocus required />
+    <button type="submit">Sign In</button>
+  </form>
+</body>
+</html>"""
+
+
+@app.get("/healthz")
+async def healthz() -> JSONResponse:
+    return JSONResponse({"status": "ok"})
+
+
+@app.get("/login", response_class=HTMLResponse)
+async def login_page() -> HTMLResponse:
+    if not _get_app_password():
+        return RedirectResponse(url="/", status_code=303)
+    return HTMLResponse(_render_login_html())
+
+
+@app.post("/login")
+async def login_submit(password: str = Form(...)):
+    expected = _get_app_password()
+    if not expected:
+        return RedirectResponse(url="/", status_code=303)
+    if not hmac.compare_digest(password.strip(), expected):
+        return HTMLResponse(_render_login_html("Incorrect password. Please try again."), status_code=401)
+    resp = RedirectResponse(url="/", status_code=303)
+    resp.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=_session_token(expected),
+        httponly=True,
+        samesite="lax",
+        max_age=60 * 60 * 24 * 14,
+    )
+    return resp
+
+
+@app.get("/logout")
+async def logout() -> RedirectResponse:
+    resp = RedirectResponse(url="/login", status_code=303)
+    resp.delete_cookie(SESSION_COOKIE_NAME)
+    return resp
+
+
+>>>>>>> main
 @app.get("/", response_class=HTMLResponse)
 async def dashboard() -> str:
     db.seed_from_csv(DEFAULT_COMPANIES_CSV)
@@ -103,6 +286,14 @@ async def dashboard() -> str:
     email_to = profile.get("email_to", "")
     max_comp = profile.get("max_companies", 5000)
     naukri_checked = "checked" if profile.get("include_naukri", True) else ""
+<<<<<<< HEAD
+=======
+    logout_btn = (
+        '<a class="badge" href="/logout" style="text-decoration:none;cursor:pointer;">Logout</a>'
+        if _get_app_password()
+        else ""
+    )
+>>>>>>> main
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -295,7 +486,11 @@ async def dashboard() -> str:
       margin-top: 12px;
       font-weight: 500;
     }}
+<<<<<<< HEAD
     input[type="text"], input[type="number"], input[type="email"], textarea {{
+=======
+    input[type="text"], input[type="number"], input[type="email"], input[type="password"], input[type="tel"], select, textarea {{
+>>>>>>> main
       width: 100%;
       background: rgba(7, 11, 20, 0.78);
       color: var(--text);
@@ -601,6 +796,30 @@ async def dashboard() -> str:
       align-items: center;
       gap: 10px;
     }}
+<<<<<<< HEAD
+=======
+    .naukri-auth-box {{
+      margin-top: 12px;
+      padding: 12px;
+      border-radius: 12px;
+      background: rgba(7, 11, 20, 0.58);
+      border: 1px solid rgba(129, 140, 248, 0.25);
+    }}
+    .naukri-cred-grid {{
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 8px;
+      align-items: center;
+    }}
+    @media (max-width: 680px) {{
+      .container {{ padding: 14px 12px 96px; }}
+      .brand h1 {{ font-size: 1.38rem; }}
+      .daemon-bar, .card {{ padding: 16px 14px; }}
+      .row, .naukri-cred-grid {{ grid-template-columns: 1fr; }}
+      .actions .btn, .naukri-actions .btn {{ width: 100%; }}
+      .toast-stack {{ right: 10px; left: 10px; top: auto; bottom: 10px; width: auto; max-width: none; }}
+    }}
+>>>>>>> main
   </style>
 </head>
 <body>
@@ -611,8 +830,14 @@ async def dashboard() -> str:
         <small>Continuous SQLite Career Crawler • Automatic Company Discovery • Freshest-First Excel</small>
       </div>
       <div class="header-badges">
+<<<<<<< HEAD
         <span class="badge">India Region Only</span>
         <span class="badge" id="company-badge">{stats['total_companies']} Companies in SQLite</span>
+=======
+        <span class="badge">India Region Only • ≤45 Days Fresh</span>
+        <span class="badge" id="company-badge">{stats['total_companies']} Companies in SQLite</span>
+        {logout_btn}
+>>>>>>> main
       </div>
     </header>
 
@@ -637,6 +862,7 @@ async def dashboard() -> str:
     </div>
 
     <div class="daemon-bar" style="background: linear-gradient(135deg, rgba(49, 46, 129, 0.45), rgba(17, 25, 43, 0.92)); border-color: rgba(129, 140, 248, 0.3);">
+<<<<<<< HEAD
       <div style="flex: 1; min-width: 280px;">
         <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
           <strong style="font-size:1.02rem;">Naukri.com Authenticated Background Search (Separate Excel)</strong>
@@ -644,11 +870,22 @@ async def dashboard() -> str:
           <span class="badge badge-stopped" id="naukri-run-pill">IDLE</span>
         </div>
         <div id="naukri-activity" style="margin-top:6px; font-size:0.88rem; color:#c7d2fe;">Step 1: Open Naukri Login to sign in manually, Step 2: Test Account Access, Step 3: Start continuous search until Stop.</div>
+=======
+      <div style="flex: 1; min-width: 260px;">
+        <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+          <strong style="font-size:1.02rem;">Naukri.com Authenticated Background Search (Separate Excel)</strong>
+          <span class="badge" id="naukri-mode-pill">HEADLESS</span>
+          <span class="badge badge-paused" id="naukri-auth-pill">LOGIN REQUIRED</span>
+          <span class="badge badge-stopped" id="naukri-run-pill">IDLE</span>
+        </div>
+        <div id="naukri-activity" style="margin-top:6px; font-size:0.88rem; color:#c7d2fe;">Step 1: Enter Mobile Number &amp; Send OTP (headless) or Import Cookies, Step 2: Verify OTP &amp; Start Search.</div>
+>>>>>>> main
         <div class="metric-strip">
           <div class="metric-chip">Pages<strong id="n-pages">0</strong></div>
           <div class="metric-chip">Collected<strong id="n-raw">0</strong></div>
           <div class="metric-chip">Matched<strong id="n-matched">0</strong></div>
           <div class="metric-chip">Unfiltered<strong id="n-unmatched">0</strong></div>
+<<<<<<< HEAD
         </div>
       </div>
       <div style="display:flex; gap:8px; flex-wrap:wrap;">
@@ -657,6 +894,35 @@ async def dashboard() -> str:
         <button class="btn btn-primary" id="naukri-start-btn" onclick="naukriStartSearch()">3. Start Naukri Search</button>
         <button class="btn btn-warn" id="naukri-stop-btn" onclick="naukriStopSearch()" disabled>Stop &amp; Export Naukri Excel</button>
         <a class="btn btn-success" id="naukri-dl-btn" href="/api/naukri/download-latest" style="display:none;">Download Naukri Excel</a>
+=======
+          <div class="metric-chip">HR Saved<strong id="n-hr">0</strong></div>
+        </div>
+        <div class="naukri-auth-box">
+          <div class="naukri-cred-grid">
+            <input type="tel" id="naukri-mobile" placeholder="10-digit Naukri Mobile Number (e.g. 9876543210)" inputmode="numeric" autocomplete="tel" />
+            <button class="btn btn-primary" id="naukri-hl-btn" onclick="naukriSendOtp()">Send OTP (Headless)</button>
+          </div>
+          <div id="naukri-otp-row" style="display:none; margin-top:8px; gap:8px; align-items:center; flex-wrap:wrap;">
+            <input type="text" id="naukri-otp" placeholder="Enter Naukri OTP" inputmode="numeric" style="flex:1; min-width:160px;" />
+            <button class="btn btn-success" id="naukri-otp-btn" onclick="naukriSubmitOtp()">Verify OTP</button>
+          </div>
+          <details style="margin-top:9px;">
+            <summary style="cursor:pointer; font-size:0.82rem; color:#93c5fd;">Or Import Naukri Browser Cookies (recommended if server IP hits CAPTCHA)</summary>
+            <textarea id="naukri-cookies" placeholder='Paste JSON cookies array or "Cookie: nauk_at=...; ..." header from your logged-in Naukri browser' style="margin-top:8px; min-height:64px;"></textarea>
+            <div style="margin-top:8px;">
+              <button class="btn btn-secondary" onclick="naukriImportCookies()">Import &amp; Verify Cookies</button>
+            </div>
+          </details>
+        </div>
+      </div>
+      <div class="naukri-actions" style="display:flex; gap:8px; flex-wrap:wrap;">
+        <button class="btn btn-secondary" id="naukri-desktop-btn" onclick="naukriOpenLogin()">Open Desktop Browser Login</button>
+        <button class="btn btn-secondary" onclick="naukriTestAccess()">Test Account Access</button>
+        <button class="btn btn-primary" id="naukri-start-btn" onclick="naukriStartSearch()">Start Naukri Search</button>
+        <button class="btn btn-warn" id="naukri-stop-btn" onclick="naukriStopSearch()" disabled>Stop &amp; Export Naukri Excel</button>
+        <a class="btn btn-success" id="naukri-dl-btn" href="/api/naukri/download-latest" style="display:none;">Download Naukri Excel</a>
+        <a class="btn btn-secondary" href="/api/hr-contacts/download">Download HR List (.xlsx)</a>
+>>>>>>> main
       </div>
     </div>
 
@@ -734,12 +1000,30 @@ async def dashboard() -> str:
       <div class="tabs-bar">
         <div class="tabs">
           <button class="tab-btn active" id="tab-jobs-btn" onclick="switchTab('jobs')">Fresh India Job Results</button>
+<<<<<<< HEAD
           <button class="tab-btn" id="tab-comp-btn" onclick="switchTab('companies')">SQLite Company Directory</button>
         </div>
         <div id="comp-search-wrap" style="display:none; gap:8px;">
           <input type="text" id="comp-search" placeholder="Search company, city, ATS..." style="width:240px;" oninput="loadCompaniesPreview()" />
           <button class="btn btn-secondary" onclick="loadCompaniesPreview()">Refresh</button>
         </div>
+=======
+          <button class="tab-btn" id="tab-hr-btn" onclick="switchTab('hr')">HR Contacts (Naukri DB)</button>
+          <button class="tab-btn" id="tab-comp-btn" onclick="switchTab('companies')">SQLite Company Directory</button>
+        </div>
+        <div id="comp-search-wrap" style="display:none; gap:8px; flex-wrap:wrap;">
+          <input type="text" id="comp-search" placeholder="Search company, city, ATS..." style="width:240px;" oninput="loadCompaniesPreview()" />
+          <button class="btn btn-secondary" onclick="loadCompaniesPreview()">Refresh</button>
+        </div>
+        <div id="hr-search-wrap" style="display:none; gap:8px; flex-wrap:wrap; align-items:center;">
+          <input type="text" id="hr-search" placeholder="Search HR email, phone, company..." style="width:220px;" oninput="loadHrContacts()" />
+          <select id="hr-profile-filter" style="width:200px;" onchange="loadHrContacts()">
+            <option value="">All Hiring Profiles</option>
+          </select>
+          <button class="btn btn-secondary" onclick="loadHrContacts()">Refresh</button>
+          <a class="btn btn-success" href="/api/hr-contacts/download">Download HR Excel (.xlsx)</a>
+        </div>
+>>>>>>> main
       </div>
 
       <div id="panel-jobs">
@@ -753,6 +1037,10 @@ async def dashboard() -> str:
                 <th>Location</th>
                 <th>Exp</th>
                 <th>Matched Skills</th>
+<<<<<<< HEAD
+=======
+                <th>HR Contact</th>
+>>>>>>> main
                 <th>Score</th>
                 <th>Source</th>
                 <th>Posted</th>
@@ -760,7 +1048,39 @@ async def dashboard() -> str:
               </tr>
             </thead>
             <tbody id="results-body">
+<<<<<<< HEAD
               <tr><td colspan="9" style="color: var(--muted);">Click "Instant Excel from SQLite DB" or "Live Crawl + DB &amp; Create Excel" to preview matched jobs.</td></tr>
+=======
+              <tr><td colspan="10" style="color: var(--muted);">Click "Instant Excel from SQLite DB" or "Live Crawl + DB &amp; Create Excel" to preview matched jobs.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="panel-hr" style="display:none;">
+        <div class="metric-strip" style="margin-top:0; margin-bottom:12px;">
+          <div class="metric-chip">Total HR Contacts<strong id="hr-stat-total">0</strong></div>
+          <div class="metric-chip">With Email<strong id="hr-stat-email">0</strong></div>
+          <div class="metric-chip">With Phone<strong id="hr-stat-phone">0</strong></div>
+          <div class="metric-chip">Hiring Profiles<strong id="hr-stat-profiles">0</strong></div>
+        </div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>HR Name</th>
+                <th>HR Email</th>
+                <th>Phone / Contact</th>
+                <th>Company</th>
+                <th>Hiring Profile (Flag)</th>
+                <th>Job Title</th>
+                <th>Location</th>
+                <th>Job Link</th>
+              </tr>
+            </thead>
+            <tbody id="hr-body">
+              <tr><td colspan="8" style="color: var(--muted);">Loading HR contacts from <code>data/hr_contacts.db</code>...</td></tr>
+>>>>>>> main
             </tbody>
           </table>
         </div>
@@ -833,12 +1153,27 @@ async def dashboard() -> str:
 
     function switchTab(tab) {{
       const isJobs = tab === 'jobs';
+<<<<<<< HEAD
       document.getElementById('panel-jobs').style.display = isJobs ? 'block' : 'none';
       document.getElementById('panel-companies').style.display = isJobs ? 'none' : 'block';
       document.getElementById('comp-search-wrap').style.display = isJobs ? 'none' : 'flex';
       document.getElementById('tab-jobs-btn').classList.toggle('active', isJobs);
       document.getElementById('tab-comp-btn').classList.toggle('active', !isJobs);
       if (!isJobs) loadCompaniesPreview();
+=======
+      const isHr = tab === 'hr';
+      const isComp = tab === 'companies';
+      document.getElementById('panel-jobs').style.display = isJobs ? 'block' : 'none';
+      document.getElementById('panel-hr').style.display = isHr ? 'block' : 'none';
+      document.getElementById('panel-companies').style.display = isComp ? 'block' : 'none';
+      document.getElementById('comp-search-wrap').style.display = isComp ? 'flex' : 'none';
+      document.getElementById('hr-search-wrap').style.display = isHr ? 'flex' : 'none';
+      document.getElementById('tab-jobs-btn').classList.toggle('active', isJobs);
+      document.getElementById('tab-hr-btn').classList.toggle('active', isHr);
+      document.getElementById('tab-comp-btn').classList.toggle('active', isComp);
+      if (isComp) loadCompaniesPreview();
+      if (isHr) loadHrContacts();
+>>>>>>> main
     }}
 
     function showMiniToast(text, kind = 'info') {{
@@ -926,6 +1261,50 @@ async def dashboard() -> str:
       `).join('');
     }}
 
+<<<<<<< HEAD
+=======
+    async function loadHrContacts() {{
+      const q = encodeURIComponent(document.getElementById('hr-search').value || '');
+      const profEl = document.getElementById('hr-profile-filter');
+      const selectedProfile = profEl ? profEl.value : '';
+      const profParam = encodeURIComponent(selectedProfile);
+      const resp = await fetch(`/api/hr-contacts?limit=250&search=${{q}}&profile=${{profParam}}`);
+      const data = await resp.json();
+      const stats = data.stats || {{}};
+      document.getElementById('hr-stat-total').innerText = stats.total_hr_contacts ?? 0;
+      document.getElementById('hr-stat-email').innerText = stats.with_email ?? 0;
+      document.getElementById('hr-stat-phone').innerText = stats.with_phone ?? 0;
+      document.getElementById('hr-stat-profiles').innerText = stats.distinct_profiles ?? 0;
+
+      if (profEl) {{
+        const profiles = data.profiles || [];
+        const options = ['<option value="">All Hiring Profiles</option>'].concat(
+          profiles.map(p => `<option value="${{p}}" ${{p === selectedProfile ? 'selected' : ''}}>${{p}}</option>`)
+        );
+        profEl.innerHTML = options.join('');
+      }}
+
+      const tbody = document.getElementById('hr-body');
+      const items = data.contacts || [];
+      if (!items.length) {{
+        tbody.innerHTML = '<tr><td colspan="8" style="color:var(--muted);">No HR emails or phone numbers captured yet. Run Naukri search to collect HR details from job descriptions.</td></tr>';
+        return;
+      }}
+      tbody.innerHTML = items.map(h => `
+        <tr>
+          <td>${{h.hr_name || '-'}}</td>
+          <td>${{h.email ? `<a class="apply-link" href="mailto:${{h.email}}">${{h.email}}</a>` : '-'}}</td>
+          <td>${{h.phone ? `<a class="apply-link" href="tel:${{h.phone.replace(/\\s+/g, '')}}">${{h.phone}}</a>` : '-'}}</td>
+          <td><strong>${{h.company_name}}</strong></td>
+          <td><span class="pill">${{h.hiring_profile}}</span></td>
+          <td>${{h.job_title || '-'}}</td>
+          <td>${{h.location || 'India'}}</td>
+          <td>${{h.apply_link ? `<a class="apply-link" href="${{h.apply_link}}" target="_blank" rel="noopener">View Job &#8599;</a>` : '-'}}</td>
+        </tr>
+      `).join('');
+    }}
+
+>>>>>>> main
     async function uploadResume() {{
       const fileInput = document.getElementById('resume_file');
       if (!fileInput.files.length) {{ showMiniToast('Select a PDF, DOCX, or TXT resume first.', 'warn'); return; }}
@@ -1004,7 +1383,11 @@ async def dashboard() -> str:
         (r.statuses || []).map(s => `${{s.source}}: ${{s.fetched_count}} (${{s.status}})`).join('  •  ');
       const tbody = document.getElementById('results-body');
       if (!r.top_jobs || !r.top_jobs.length) {{
+<<<<<<< HEAD
         tbody.innerHTML = '<tr><td colspan="9">No matching India jobs found for these filters yet.</td></tr>';
+=======
+        tbody.innerHTML = '<tr><td colspan="10">No matching India jobs found for these filters yet.</td></tr>';
+>>>>>>> main
       }} else {{
         tbody.innerHTML = r.top_jobs.map(j => `
           <tr>
@@ -1013,6 +1396,10 @@ async def dashboard() -> str:
             <td>${{j.location}}</td>
             <td>${{j.experience || '-'}}</td>
             <td>${{(j.matched_skills || []).join(', ') || '-'}}</td>
+<<<<<<< HEAD
+=======
+            <td>${{j.hr_contact || '-'}}</td>
+>>>>>>> main
             <td><strong>${{j.relevance_score}}%</strong></td>
             <td>${{j.source}}</td>
             <td>${{j.posted_raw || 'Recently'}}</td>
@@ -1158,6 +1545,22 @@ async def dashboard() -> str:
     }})();
 
     function applyNaukriSnapshot(d) {{
+<<<<<<< HEAD
+=======
+      const modePill = document.getElementById('naukri-mode-pill');
+      if (modePill) {{
+        modePill.innerText = d.headless_mode ? 'HEADLESS' : 'DESKTOP';
+      }}
+      const deskBtn = document.getElementById('naukri-desktop-btn');
+      if (deskBtn) {{
+        deskBtn.style.display = d.desktop_display_available === false ? 'none' : 'inline-flex';
+      }}
+      const otpRow = document.getElementById('naukri-otp-row');
+      if (otpRow) {{
+        otpRow.style.display = d.otp_required ? 'flex' : 'none';
+      }}
+
+>>>>>>> main
       const authPill = document.getElementById('naukri-auth-pill');
       if (d.account_accessible) {{
         authPill.innerText = d.account_name ? `ACCESSIBLE (${{d.account_name}})` : 'ACCESSIBLE';
@@ -1176,6 +1579,11 @@ async def dashboard() -> str:
       document.getElementById('n-raw').innerText = d.raw_count ?? 0;
       document.getElementById('n-matched').innerText = d.matched_count ?? 0;
       document.getElementById('n-unmatched').innerText = d.unmatched_count ?? 0;
+<<<<<<< HEAD
+=======
+      const hrChip = document.getElementById('n-hr');
+      if (hrChip) hrChip.innerText = d.hr_contacts_count ?? 0;
+>>>>>>> main
 
       document.getElementById('naukri-start-btn').disabled = (st === 'running');
       document.getElementById('naukri-stop-btn').disabled = (st !== 'running');
@@ -1191,6 +1599,75 @@ async def dashboard() -> str:
     refreshNaukriStatus();
     setInterval(refreshNaukriStatus, 2000);
 
+<<<<<<< HEAD
+=======
+    async function naukriSendOtp() {{
+      const mobile = document.getElementById('naukri-mobile').value.trim();
+      if (!mobile) {{ showMiniToast('Enter your 10-digit Naukri mobile number.', 'warn'); return; }}
+      const btn = document.getElementById('naukri-hl-btn');
+      btn.disabled = true;
+      showMiniToast('Requesting Naukri OTP headlessly...', 'info');
+      try {{
+        const resp = await fetch('/api/naukri/send-otp', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{ mobile }})
+        }});
+        const data = await resp.json();
+        applyNaukriSnapshot(data);
+        if (data.account_accessible) {{
+          showMiniToast('Naukri session is already active!', 'success');
+        }} else if (data.otp_required) {{
+          showMiniToast('OTP sent to your mobile — enter it below and click Verify OTP.', 'success');
+          const otpInput = document.getElementById('naukri-otp');
+          if (otpInput) otpInput.focus();
+        }} else {{
+          showMiniToast(data.last_error || 'Could not send OTP.', 'error');
+        }}
+      }} finally {{
+        btn.disabled = false;
+      }}
+    }}
+
+    async function naukriSubmitOtp() {{
+      const otp = document.getElementById('naukri-otp').value.trim();
+      if (!otp) {{ showMiniToast('Enter the OTP code.', 'warn'); return; }}
+      const btn = document.getElementById('naukri-otp-btn');
+      if (btn) btn.disabled = true;
+      try {{
+        const resp = await fetch('/api/naukri/submit-otp', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{ otp }})
+        }});
+        const data = await resp.json();
+        applyNaukriSnapshot(data);
+        if (data.account_accessible) {{
+          document.getElementById('naukri-otp').value = '';
+          showMiniToast('Mobile OTP verified! Ready to start Naukri search.', 'success');
+        }} else {{
+          showMiniToast(data.last_error || 'OTP failed', 'error');
+        }}
+      }} finally {{
+        if (btn) btn.disabled = false;
+      }}
+    }}
+
+    async function naukriImportCookies() {{
+      const cookies = document.getElementById('naukri-cookies').value.trim();
+      if (!cookies) {{ showMiniToast('Paste Naukri cookies first.', 'warn'); return; }}
+      showMiniToast('Importing Naukri cookies & verifying access...', 'info');
+      const resp = await fetch('/api/naukri/import-cookies', {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{ cookies }})
+      }});
+      const data = await resp.json();
+      applyNaukriSnapshot(data);
+      showMiniToast(data.account_accessible ? 'Naukri cookies verified!' : (data.last_error || 'Cookies not signed in'), data.account_accessible ? 'success' : 'error');
+    }}
+
+>>>>>>> main
     async function naukriOpenLogin() {{
       showMiniToast('Opening Naukri login browser window...', 'info');
       const resp = await fetch('/api/naukri/open-login', {{ method: 'POST' }});
@@ -1435,6 +1912,10 @@ async def _background_search(req: SearchRequest) -> None:
             email_to=req.email_to or None,
             event_cb=_on_event,
             db=db,
+<<<<<<< HEAD
+=======
+            hr_db=hr_db,
+>>>>>>> main
         )
         _RUN_STATE["last_result"] = res
         _RUN_STATE["percent"] = 100
@@ -1491,6 +1972,24 @@ async def api_naukri_open_login() -> JSONResponse:
         raise HTTPException(status_code=500, detail=str(exc))
 
 
+<<<<<<< HEAD
+=======
+@app.post("/api/naukri/send-otp")
+async def api_naukri_send_otp(req: NaukriMobileRequest) -> JSONResponse:
+    return JSONResponse(await naukri_worker.request_mobile_otp(req.mobile))
+
+
+@app.post("/api/naukri/submit-otp")
+async def api_naukri_submit_otp(req: NaukriOtpRequest) -> JSONResponse:
+    return JSONResponse(await naukri_worker.submit_otp(req.otp))
+
+
+@app.post("/api/naukri/import-cookies")
+async def api_naukri_import_cookies(req: NaukriCookiesRequest) -> JSONResponse:
+    return JSONResponse(await naukri_worker.import_cookies(req.cookies))
+
+
+>>>>>>> main
 @app.post("/api/naukri/test-access")
 async def api_naukri_test_access() -> JSONResponse:
     return JSONResponse(await naukri_worker.test_account_access())
@@ -1527,3 +2026,29 @@ async def api_naukri_download_latest() -> FileResponse:
         filename="latest_naukri_jobs.xlsx",
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
+<<<<<<< HEAD
+=======
+
+
+@app.get("/api/hr-contacts")
+async def api_list_hr_contacts(limit: int = 250, search: str = "", profile: str = "") -> JSONResponse:
+    contacts = hr_db.list_hr_contacts(limit=min(limit, 1000), search=search, profile=profile)
+    return JSONResponse(
+        {
+            "contacts": contacts,
+            "profiles": hr_db.get_distinct_profiles(),
+            "stats": hr_db.get_stats(),
+        }
+    )
+
+
+@app.get("/api/hr-contacts/download")
+async def api_download_hr_contacts(search: str = "", profile: str = "") -> FileResponse:
+    rows = hr_db.list_hr_contacts(limit=5000, search=search, profile=profile)
+    out_file = export_hr_contacts_to_excel(rows, output_dir=DEFAULT_OUTPUT_DIR)
+    return FileResponse(
+        path=str(out_file),
+        filename="latest_naukri_hr_contacts.xlsx",
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+>>>>>>> main
