@@ -1,0 +1,103 @@
+name,career_url,ats_type,ats_token,hq_india_city,industry,enabled
+Razorpay,https://boards.greenhouse.io/razorpay,greenhouse,razorpay,Bengaluru,Fintech,true
+Postman,https://boards.greenhouse.io/postman,greenhouse,postman,Bengaluru,Developer Tools,true
+Groww,https://boards.greenhouse.io/groww,greenhouse,groww,Bengaluru,Fintech,true
+BrowserStack,https://boards.greenhouse.io/browserstack,greenhouse,browserstack,Mumbai,SaaS,true
+Chargebee,https://boards.greenhouse.io/chargebee,greenhouse,chargebee,Chennai,SaaS,true
+CleverTap,https://boards.greenhouse.io/clevertap,greenhouse,clevertap,Mumbai,SaaS,true
+PhonePe,https://boards.greenhouse.io/phonepe,greenhouse,phonepe,Bengaluru,Fintech,true
+Meesho,https://jobs.lever.co/meesho,lever,meesho,Bengaluru,E-Commerce,true
+CRED,https://jobs.lever.co/cred,lever,cred,Bengaluru,Fintech,true
+Zeta,https://jobs.lever.co/zeta,lever,zeta,Bengaluru,Fintech,true
+Dunzo,https://jobs.lever.co/dunzo,lever,dunzo,Bengaluru,Logistics,true
+Khatabook,https://jobs.lever.co/khatabook,lever,khatabook,Bengaluru,Fintech,true
+ShareChat,https://jobs.lever.co/sharechat,lever,sharechat,Bengaluru,Social,true
+Zepto,https://jobs.lever.co/zepto,lever,zepto,Mumbai,Quick Commerce,true
+Hasura,https://boards.greenhouse.io/hasura,greenhouse,hasura,Bengaluru,Developer Tools,true
+Harness,https://boards.greenhouse.io/harness,greenhouse,harness,Bengaluru,DevOps,true
+Rubrik,https://boards.greenhouse.io/rubrik,greenhouse,rubrik,Bengaluru,Cloud Security,true
+Databricks,https://boards.greenhouse.io/databricks,greenhouse,databricks,Bengaluru,Data & AI,true
+Stripe,https://boards.greenhouse.io/stripe,greenhouse,stripe,Bengaluru,Fintech,true
+Coinbase,https://boards.greenhouse.io/coinbase,greenhouse,coinbase,Bengaluru,Fintech,true
+Airbnb,https://boards.greenhouse.io/airbnb,greenhouse,airbnb,Bengaluru,Travel Tech,true
+Figma,https://boards.greenhouse.io/figma,greenhouse,figma,Bengaluru,Design SaaS,true
+Atlassian,https://www.atlassian.com/company/careers/all-jobs,generic,,Bengaluru,Enterprise SaaS,true
+Swiggy,https://careers.swiggy.com/,generic,,Bengaluru,Food & Delivery,true
+Zomato,https://www.zomato.com/careers,generic,,Gurugram,Food & Delivery,true
+Flipkart,https://www.flipkartcareers.com/,generic,,Bengaluru,E-Commerce,true
+Zerodha,https://zerodha.com/careers/,generic,,Bengaluru,Fintech,true
+Zoho,https://www.zoho.com/careers/,generic,,Chennai,SaaS,true
+Freshworks,https://www.freshworks.com/company/careers/,generic,,Chennai,SaaS,true
+Dream11,https://www.dreamsports.group/careers/,generic,,Mumbai,Gaming,true
+Paytm,https://paytm.com/careers/,generic,,Noida,Fintech,true
+Nykaa,https://www.nykaa.com/careers,generic,,Mumbai,E-Commerce,true
+Lenskart,https://www.lenskart.com/careers,generic,,Gurugram,Retail Tech,true
+Urban Company,https://careers.urbancompany.com/,generic,,Gurugram,Consumer Tech,true
+Cars24,https://www.cars24.com/careers/,generic,,Gurugram,Auto Tech,true
+Spinny,https://www.spinny.com/careers/,generic,,Gurugram,Auto Tech,true
+Delhivery,https://www.delhivery.com/careers/,generic,,Gurugram,Logistics,true
+Policybazaar,https://www.policybazaar.com/careers/,generic,,Gurugram,Insurtech,true
+Acko,https://www.acko.com/careers/,generic,,Bengaluru,Insurtech,true
+Pine Labs,https://www.pinelabs.com/careers,generic,,Noida,Fintech,true
+TCS,https://www.tcs.com/careers/india,generic,,Mumbai,IT Services,true
+Infosys,https://www.infosys.com/careers/,generic,,Bengaluru,IT Services,true
+Wipro,https://careers.wipro.com/,generic,,Bengaluru,IT Services,true
+HCLTech,https://www.hcltech.com/careers/india,generic,,Noida,IT Services,true
+Tech Mahindra,https://careers.techmahindra.com/,generic,,Pune,IT Services,true
+LTIMindtree,https://www.ltimindtree.com/careers/,generic,,Mumbai,IT Services,true
+Persistent Systems,https://www.persistent.com/careers/,generic,,Pune,IT Services,true
+Coforge,https://www.coforge.com/careers,generic,,Noida,IT Services,true
+Mphasis,https://careers.mphasis.com/,generic,,Bengaluru,IT Services,true
+Hexaware,https://jobs.hexaware.com/,generic,,Navi Mumbai,IT Services,true
+Oracle India,https://careers.oracle.com/,generic,,Bengaluru,Enterprise Software,true
+SAP Labs India,https://jobs.sap.com/,generic,,Bengaluru,Enterprise Software,true
+Microsoft India,https://careers.microsoft.com/,generic,,Hyderabad,Cloud & AI,true
+Google India,https://www.google.com/about/careers/applications/,generic,,Bengaluru,Big Tech,true
+Amazon India,https://www.amazon.jobs/en/locations/india,generic,,Bengaluru,Big Tech,true
+Adobe India,https://careers.adobe.com/,generic,,Noida,SaaS,true
+Salesforce India,https://careers.salesforce.com/,generic,,Hyderabad,CRM SaaS,true
+Cisco India,https://jobs.cisco.com/,generic,,Bengaluru,Networking,true
+Qualcomm India,https://careers.qualcomm.com/,generic,,Hyderabad,Semiconductors,true
+NVIDIA India,https://nvidia.wd5.myworkdayjobs.com/NVIDIAExternalCareerSite,workday,,Bengaluru,AI & Hardware,true
+Walmart Global Tech India,https://walmart.wd5.myworkdayjobs.com/WalmartExternal,workday,,Bengaluru,Retail Tech,true
+Target India,https://target.wd5.myworkdayjobs.com/targetcareers,workday,,Bengaluru,Retail Tech,true
+Mastercard India,https://mastercard.wd1.myworkdayjobs.com/CorporateCareers,workday,,Pune,Fintech,true
+PayPal India,https://paypal.wd1.myworkdayjobs.com/jobs,workday,,Chennai,Fintech,true
+Intuit India,https://jobs.intuit.com/,generic,,Bengaluru,Fintech,true
+ServiceNow India,https://careers.servicenow.com/,generic,,Hyderabad,Enterprise SaaS,true
+Uber India,https://www.uber.com/in/en/careers/,generic,,Bengaluru,Mobility,true
+LinkedIn India,https://careers.linkedin.com/,generic,,Bengaluru,Social,true
+Sprinklr,https://www.sprinklr.com/careers/,generic,,Gurugram,SaaS,true
+Innovaccer,https://innovaccer.com/careers,generic,,Noida,Healthtech,true
+Druva,https://www.druva.com/about/careers,generic,,Pune,Cloud Backup,true
+Icertis,https://www.icertis.com/careers/,generic,,Pune,Enterprise SaaS,true
+Gupshup,https://www.gupshup.io/careers,generic,,Mumbai,CPaaS,true
+InMobi,https://www.inmobi.com/company/careers,generic,,Bengaluru,AdTech,true
+MakeMyTrip,https://careers.makemytrip.com/,generic,,Gurugram,Travel Tech,true
+Ixigo,https://www.ixigo.com/careers,generic,,Gurugram,Travel Tech,true
+ola,https://www.olacabs.com/careers,generic,,Bengaluru,Mobility,true
+Jio,https://careers.jio.com/,generic,,Mumbai,Telecom & Tech,true
+Airtel,https://www.airtel.in/careers/,generic,,Gurugram,Telecom & Tech,true
+Upstox,https://upstox.com/careers/,generic,,Mumbai,Fintech,true
+angelOne,https://www.angelone.in/careers,generic,,Mumbai,Fintech,true
+Slice,https://www.sliceit.com/careers,generic,,Bengaluru,Fintech,true
+Jupiter,https://jupiter.money/careers/,generic,,Bengaluru,Fintech,true
+Fi Money,https://fi.money/careers,generic,,Bengaluru,Fintech,true
+Smallcase,https://www.smallcase.com/careers/,generic,,Bengaluru,Fintech,true
+Cashfree Payments,https://www.cashfree.com/careers/,generic,,Bengaluru,Fintech,true
+Juspay,https://juspay.in/careers,generic,,Bengaluru,Fintech,true
+MoEngage,https://www.moengage.com/careers/,generic,,Bengaluru,SaaS,true
+LeadSquared,https://www.leadsquared.com/careers/,generic,,Bengaluru,SaaS,true
+Darwinbox,https://darwinbox.com/careers,generic,,Hyderabad,HR Tech,true
+Keka,https://www.keka.com/careers,generic,,Hyderabad,HR Tech,true
+Whatfix,https://whatfix.com/careers/,generic,,Bengaluru,SaaS,true
+Yellow.ai,https://yellow.ai/careers/,generic,,Bengaluru,Conversational AI,true
+Uniphore,https://www.uniphore.com/careers/,generic,,Chennai,AI SaaS,true
+Sarvam AI,https://www.sarvam.ai/careers,generic,,Bengaluru,AI,true
+Krutrim,https://www.olakrutrim.com/careers,generic,,Bengaluru,AI,true
+Deel,https://jobs.ashbyhq.com/deel,ashby,deel,Bengaluru,HR Tech,true
+Linear,https://jobs.ashbyhq.com/linear,ashby,linear,Bengaluru,SaaS,true
+Notion,https://jobs.ashbyhq.com/notion,ashby,notion,Hyderabad,Productivity,true
+Visa India,https://jobs.smartrecruiters.com/Visa,smartrecruiters,Visa,Bengaluru,Fintech,true
+Bosch India,https://jobs.smartrecruiters.com/BoschGroup,smartrecruiters,BoschGroup,Bengaluru,Engineering,true
+Publicis Sapient India,https://jobs.smartrecruiters.com/PublicisGroupe,smartrecruiters,PublicisGroupe,Gurugram,Digital Consulting,true

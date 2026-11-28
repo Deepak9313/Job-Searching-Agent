@@ -1,0 +1,93 @@
+from datetime import datetime, timezone
+from pathlib import Path
+from fastapi.testclient import TestClient
+from openpyxl import load_workbook
+
+from src.database import JobDatabase
+from src.models import JobListing, SearchCriteria
+from src.naukri_session_worker import NaukriSessionWorker, build_naukri_search_url, parse_naukri_dom_html
+from src.web_app import app
+
+
+def test_build_naukri_search_url_matches_desk_format():
+    url = build_naukri_search_url("software developer", "Gurgram, India", 4)
+    assert (
+        url
+        == "https://www.naukri.com/software-developer-jobs-in-gurugram?k=software%20developer&l=gurugram&experience=4&nignbevent_src=jobsearchDeskGNB"
+    )
+
+
+def test_parse_naukri_dom_html():
+    html = """
+    <div class="srp-jobtuple-wrapper">
+      <a class="title" href="https://www.naukri.com/job-listings-python-backend-999">Python Backend Engineer</a>
+      <a class="comp-name">FinTech India</a>
+      <span class="expwdth">2-5 Yrs</span>
+      <span class="locWdth">Gurugram</span>
+      <span class="job-desc">Build APIs with Python, FastAPI and PostgreSQL.</span>
+      <ul class="tags-gt"><li>Python</li><li>FastAPI</li></ul>
+      <span class="job-post-day">1 Day Ago</span>
+    </div>
+    """
+    jobs = parse_naukri_dom_html(html)
+    assert len(jobs) == 1
+    assert jobs[0].title == "Python Backend Engineer"
+    assert jobs[0].company == "FinTech India"
+    assert jobs[0].location == "Gurugram"
+    assert "Python" in jobs[0].skills_found
+
+
+def test_naukri_separate_excel_export(tmp_path: Path):
+    db = JobDatabase(tmp_path / "naukri_test.db")
+    out_dir = tmp_path / "output"
+    worker = NaukriSessionWorker(db=db, output_dir=out_dir)
+
+    worker.raw_collected = {
+        "https://www.naukri.com/job-1": JobListing(
+            title="Python FastAPI Developer",
+            company="TechOne",
+            apply_link="https://www.naukri.com/job-1",
+            source="Naukri.com (Authenticated)",
+            location="Gurugram, India",
+            description="3-5 years Python FastAPI",
+            posted_at=datetime.now(timezone.utc),
+            posted_raw="Today",
+        ),
+        "https://www.naukri.com/job-2": JobListing(
+            title="HR Recruiter",
+            company="TechTwo",
+            apply_link="https://www.naukri.com/job-2",
+            source="Naukri.com (Authenticated)",
+            location="Noida, India",
+            description="Talent acquisition non-IT",
+            posted_at=datetime.now(timezone.utc),
+            posted_raw="Today",
+        ),
+    }
+
+    criteria = SearchCriteria(keywords=["Python", "FastAPI"], location="Gurugram", experience_years=4.0)
+    excel_file = Path(worker.export_naukri_excel(criteria))
+    assert excel_file.exists()
+    assert excel_file.name.startswith("naukri_jobs_")
+    assert (out_dir / "latest_naukri_jobs.xlsx").exists()
+
+    wb = load_workbook(excel_file)
+    assert wb["India Jobs"].cell(row=2, column=2).value == "Python FastAPI Developer"
+    assert wb["Unmatched & Unfiltered Jobs"].cell(row=2, column=2).value == "HR Recruiter"
+
+
+def test_naukri_api_requires_login_check(tmp_path: Path, monkeypatch):
+    import src.web_app as web_app
+
+    db = JobDatabase(tmp_path / "api_naukri.db")
+    worker = NaukriSessionWorker(db=db, output_dir=tmp_path / "output")
+    monkeypatch.setattr(web_app, "naukri_worker", worker)
+
+    client = TestClient(app)
+    st = client.get("/api/naukri/status")
+    assert st.status_code == 200
+    assert st.json()["account_accessible"] is False
+
+    # Starting search before verifying login must reject cleanly
+    res = client.post("/api/naukri/start", json={"keywords": "Python", "location": "Gurugram", "experience_years": 3})
+    assert res.status_code == 400
