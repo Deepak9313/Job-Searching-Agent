@@ -68,8 +68,6 @@ def test_filter_india_only_and_sort_fresh_to_old():
     assert len(unmatched) == 1
     assert unmatched[0][0].company == "USCorp"
     assert "Non-India" in unmatched[0][1]
-<<<<<<< HEAD
-=======
 
 
 def test_filter_excludes_jobs_older_than_45_days():
@@ -99,4 +97,3 @@ def test_filter_excludes_jobs_older_than_45_days():
     assert len(matched) == 1
     assert matched[0].company == "FreshTech"
     assert len(unmatched) == 0
->>>>>>> main

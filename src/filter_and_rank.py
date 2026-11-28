@@ -3,10 +3,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timezone
 
-<<<<<<< HEAD
-=======
 from src.crawlers.base import MAX_JOB_AGE_DAYS, is_job_within_max_age
->>>>>>> main
 from src.india_geo import is_india_job, location_match_score
 from src.models import JobListing, SearchCriteria
 
@@ -66,11 +63,8 @@ def partition_and_rank_jobs(
     unmatched_dedup: dict[str, tuple[JobListing, str]] = {}
 
     for job in raw_jobs:
-<<<<<<< HEAD
-=======
         if not is_job_within_max_age(job.posted_at, max_age_days=MAX_JOB_AGE_DAYS):
             continue
->>>>>>> main
         dedup_key = f"{_normalize_text(job.company)}::{_normalize_text(job.title)}"
         is_india_board = job.source.lower().startswith(("naukri", "linkedin", "adzuna india"))
 

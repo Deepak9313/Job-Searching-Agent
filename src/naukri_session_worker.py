@@ -2,11 +2,8 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
-<<<<<<< HEAD
-=======
 import json
 import os
->>>>>>> main
 from pathlib import Path
 import re
 from typing import Optional
@@ -14,12 +11,6 @@ from urllib.parse import quote
 
 from bs4 import BeautifulSoup
 
-<<<<<<< HEAD
-from src.crawlers.base import parse_experience_range, parse_posted_datetime, strip_html
-from src.database import JobDatabase
-from src.excel_exporter import export_jobs_to_excel
-from src.filter_and_rank import partition_and_rank_jobs
-=======
 from src.crawlers.base import (
     DEFAULT_HEADERS,
     MAX_JOB_AGE_DAYS,
@@ -33,7 +24,6 @@ from src.excel_exporter import export_jobs_to_excel
 from src.filter_and_rank import partition_and_rank_jobs
 from src.hr_database import HRDatabase
 from src.hr_extractor import extract_hr_contacts
->>>>>>> main
 from src.india_geo import is_india_job
 from src.models import JobListing, SearchCriteria, SourceStatus
 
@@ -42,8 +32,6 @@ NAUKRI_PROFILE_DIR = BASE_DIR / "data" / "naukri_browser_profile"
 DEFAULT_OUTPUT_DIR = BASE_DIR / "output"
 
 
-<<<<<<< HEAD
-=======
 def _has_desktop_display() -> bool:
     if os.name == "nt":
         return True
@@ -102,7 +90,6 @@ def parse_cookie_input(raw: str) -> list[dict]:
     return cookies
 
 
->>>>>>> main
 def _naukri_slug(text: str) -> str:
     return "-".join(part for part in re.sub(r"[^a-zA-Z0-9\s]", " ", text.lower()).split() if part)
 
@@ -181,20 +168,14 @@ def parse_naukri_dom_html(html: str) -> list[JobListing]:
         date_el = card.select_one("span.job-post-day, span.fleft.postedDate")
         posted_raw = date_el.get_text(" ", strip=True) if date_el else ""
         posted_at = parse_posted_datetime(posted_raw)
-<<<<<<< HEAD
-=======
         if not is_job_within_max_age(posted_at, max_age_days=MAX_JOB_AGE_DAYS):
             continue
->>>>>>> main
         min_e, max_e, parsed_exp = parse_experience_range(exp_text or desc_text)
 
         if not is_india_job(loc_text, desc_text, source_is_india_board=True):
             continue
 
-<<<<<<< HEAD
-=======
         hr_info = extract_hr_contacts(desc_text)
->>>>>>> main
         jobs.append(
             JobListing(
                 title=title,
@@ -211,10 +192,7 @@ def parse_naukri_dom_html(html: str) -> list[JobListing]:
                 posted_raw=posted_raw,
                 salary=sal_text,
                 skills_found=tags,
-<<<<<<< HEAD
-=======
                 hr_contact=str(hr_info["contact_summary"]),
->>>>>>> main
             )
         )
     return jobs
@@ -223,10 +201,6 @@ def parse_naukri_dom_html(html: str) -> list[JobListing]:
 class NaukriSessionWorker:
     """Manages user-authenticated Naukri browser session and continuous stop-controlled search."""
 
-<<<<<<< HEAD
-    def __init__(self, db: JobDatabase, output_dir: str | Path = DEFAULT_OUTPUT_DIR) -> None:
-        self.db = db
-=======
     def __init__(
         self,
         db: JobDatabase,
@@ -235,28 +209,17 @@ class NaukriSessionWorker:
     ) -> None:
         self.db = db
         self.hr_db = hr_db or HRDatabase(db.db_path.parent / "hr_contacts.db")
->>>>>>> main
         self.output_dir = Path(output_dir)
         NAUKRI_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
 
         self._pw = None
         self._context = None
-<<<<<<< HEAD
-=======
         self._context_headless: Optional[bool] = None
->>>>>>> main
         self._login_lock = asyncio.Lock()
 
         self._task: Optional[asyncio.Task] = None
         self._stop_event = asyncio.Event()
 
-<<<<<<< HEAD
-        self.login_window_open: bool = False
-        self.account_accessible: bool = False
-        self.account_name: str = ""
-        self.search_state: str = "idle"  # idle | running | stopping | completed | error
-        self.activity: str = "Step 1: Click 'Open Naukri Login' to sign in to your Naukri account."
-=======
         self.headless_mode: bool = self._default_headless()
         self.login_window_open: bool = False
         self.otp_required: bool = False
@@ -266,7 +229,6 @@ class NaukriSessionWorker:
         self.activity: str = (
             "Step 1: Enter Mobile Number & Send OTP (headless) or Import Cookies / Open Desktop Login, then Start Search."
         )
->>>>>>> main
         self.pages_scanned: int = 0
         self.cycles_completed: int = 0
         self.raw_collected: dict[str, JobListing] = {}
@@ -276,22 +238,6 @@ class NaukriSessionWorker:
         self.last_error: str = ""
         self._session_filename: Optional[str] = None
 
-<<<<<<< HEAD
-    async def _ensure_context(self, headless: bool = False):
-        """Reuse or launch a persistent Chromium/Chrome/Edge browser context."""
-        from playwright.async_api import async_playwright
-
-        # Check if existing context is alive
-        if self._context is not None:
-            try:
-                _ = self._context.pages
-                return self._context
-            except Exception:
-                await self._close_context()
-
-        self._pw = await async_playwright().start()
-        launch_args = ["--disable-blink-features=AutomationControlled"]
-=======
     @staticmethod
     def _default_headless() -> bool:
         env_val = os.getenv("NAUKRI_HEADLESS", "").strip().lower()
@@ -330,42 +276,29 @@ class NaukriSessionWorker:
             "--no-sandbox",
             "--disable-dev-shm-usage",
         ]
->>>>>>> main
         last_exc = None
         for channel in ("chrome", "msedge", None):
             try:
                 kwargs = {
                     "user_data_dir": str(NAUKRI_PROFILE_DIR),
-<<<<<<< HEAD
-                    "headless": headless,
-                    "args": launch_args,
-                    "viewport": {"width": 1280, "height": 840},
-=======
                     "headless": use_headless,
                     "args": launch_args,
                     "viewport": {"width": 1280, "height": 840},
                     "user_agent": DEFAULT_HEADERS["User-Agent"],
                     "locale": "en-IN",
->>>>>>> main
                 }
                 if channel:
                     kwargs["channel"] = channel
                 self._context = await self._pw.chromium.launch_persistent_context(**kwargs)
-<<<<<<< HEAD
-=======
                 self._context_headless = use_headless
                 try:
                     self._context.on("close", lambda _c: self._mark_context_closed())
                 except Exception:
                     pass
->>>>>>> main
                 return self._context
             except Exception as exc:
                 last_exc = exc
                 continue
-<<<<<<< HEAD
-        raise RuntimeError(f"Could not launch Chrome/Edge browser for Naukri session: {last_exc}")
-=======
         raise RuntimeError(f"Could not launch Chromium/Chrome/Edge for Naukri session: {last_exc}")
 
     async def _get_page(self, headless: Optional[bool] = None):
@@ -383,7 +316,6 @@ class NaukriSessionWorker:
                 if not p.is_closed():
                     return ctx, p
             return ctx, await ctx.new_page()
->>>>>>> main
 
     async def _close_context(self) -> None:
         if self._context is not None:
@@ -392,10 +324,7 @@ class NaukriSessionWorker:
             except Exception:
                 pass
             self._context = None
-<<<<<<< HEAD
-=======
         self._context_headless = None
->>>>>>> main
         if self._pw is not None:
             try:
                 await self._pw.stop()
@@ -404,49 +333,6 @@ class NaukriSessionWorker:
             self._pw = None
         self.login_window_open = False
 
-<<<<<<< HEAD
-    async def open_login_window(self) -> dict:
-        """Open a visible browser window at Naukri login so the user can sign in manually."""
-        async with self._login_lock:
-            ctx = await self._ensure_context(headless=False)
-            page = ctx.pages[0] if ctx.pages else await ctx.new_page()
-            await page.goto("https://www.naukri.com/nlogin/login", wait_until="domcontentloaded", timeout=30000)
-            await page.bring_to_front()
-            self.login_window_open = True
-            self.activity = "Naukri browser window opened. Sign in manually, then click 'Test Naukri Access'."
-            return self.status_snapshot()
-
-    async def test_account_access(self) -> dict:
-        """Verify whether the Naukri session is logged in and job search is accessible."""
-        async with self._login_lock:
-            self.activity = "Testing Naukri account accessibility..."
-            try:
-                ctx = await self._ensure_context(headless=False)
-                page = ctx.pages[0] if ctx.pages else await ctx.new_page()
-                await page.goto("https://www.naukri.com/mnjuser/homepage", wait_until="domcontentloaded", timeout=30000)
-                await asyncio.sleep(2.0)
-
-                current_url = page.url.lower()
-                title = (await page.title()) or ""
-                body_text = (await page.inner_text("body"))[:2000] if await page.locator("body").count() else ""
-
-                is_login_redirect = "nlogin" in current_url or "login" in title.lower()
-                has_profile_markers = any(
-                    marker in body_text.lower()
-                    for marker in ("my naukri", "profile", "recommended jobs", "complete profile", "search jobs")
-                ) and not is_login_redirect
-
-                if has_profile_markers:
-                    # Try reading display name if visible
-                    name_guess = ""
-                    for sel in ("div.info__heading", "div.user-name", "span.fullname"):
-                        if await page.locator(sel).count() > 0:
-                            name_guess = (await page.locator(sel).first.inner_text()).strip()
-                            if name_guess:
-                                break
-                    self.account_accessible = True
-                    self.account_name = name_guess or "Verified Naukri Account"
-=======
     async def _inspect_login_state(self, page) -> tuple[bool, str]:
         """Check whether the Naukri page shows an authenticated user session."""
         current_url = (page.url or "").lower()
@@ -779,17 +665,12 @@ class NaukriSessionWorker:
                     self.account_accessible = True
                     self.account_name = name_guess
                     self.otp_required = False
->>>>>>> main
                     self.last_error = ""
                     self.activity = f"Account accessible ({self.account_name}). Ready to start Naukri background search."
                 else:
                     self.account_accessible = False
                     self.account_name = ""
-<<<<<<< HEAD
-                    self.activity = "Not logged in yet. Complete login in the Naukri browser window, then re-test."
-=======
                     self.activity = "Not logged in yet. Sign in headlessly (or import cookies), then re-test."
->>>>>>> main
             except Exception as exc:
                 self.account_accessible = False
                 self.last_error = str(exc)
@@ -830,11 +711,7 @@ class NaukriSessionWorker:
 
     def export_naukri_excel(self, criteria: SearchCriteria) -> str:
         """Create separate naukri_jobs_<timestamp>.xlsx with Matched + Unmatched/Unfiltered sheets."""
-<<<<<<< HEAD
-        raw_list = list(self.raw_collected.values())
-=======
         raw_list = [j for j in self.raw_collected.values() if is_job_within_max_age(j.posted_at, MAX_JOB_AGE_DAYS)]
->>>>>>> main
         matched, unmatched = partition_and_rank_jobs(raw_list, criteria)
         self.matched_count = len(matched)
         self.unmatched_count = len(unmatched)
@@ -1033,8 +910,6 @@ class NaukriSessionWorker:
                 continue
         return False
 
-<<<<<<< HEAD
-=======
     async def _enrich_jobs_hr_contacts(self, ctx, jobs: list[JobListing], max_fetch: int = 8) -> None:
         """Fetch Naukri detail pages for top cards to extract HR email/phone from full job descriptions."""
         fetched = 0
@@ -1058,7 +933,6 @@ class NaukriSessionWorker:
             except Exception:
                 continue
 
->>>>>>> main
     async def _search_loop(self, criteria: SearchCriteria) -> None:
         # Build search queries from user's keywords (max 2-3 terms per query so Naukri returns rich results)
         raw_kws = [k.strip() for k in criteria.keywords if k.strip()]
@@ -1074,27 +948,16 @@ class NaukriSessionWorker:
         exp_int = max(0, int(round(criteria.experience_years)))
 
         try:
-<<<<<<< HEAD
-            ctx = await self._ensure_context(headless=False)
-            page = ctx.pages[0] if ctx.pages else await ctx.new_page()
-
-            q_idx = 0
-            while not self._stop_event.is_set():
-=======
             ctx, page = await self._get_page(headless=self.headless_mode)
 
             q_idx = 0
             while not self._stop_event.is_set():
                 if page.is_closed():
                     ctx, page = await self._get_page(headless=self.headless_mode)
->>>>>>> main
                 kw_query = queries[q_idx % len(queries)]
                 q_idx += 1
 
                 # Perform search through Naukri's real search box first
-<<<<<<< HEAD
-                submitted = await self._submit_search_via_ui(page, kw_query, loc_clean, exp_int)
-=======
                 try:
                     submitted = await self._submit_search_via_ui(page, kw_query, loc_clean, exp_int)
                 except Exception as nav_exc:
@@ -1104,7 +967,6 @@ class NaukriSessionWorker:
                         submitted = await self._submit_search_via_ui(page, kw_query, loc_clean, exp_int)
                     else:
                         raise
->>>>>>> main
                 if not submitted or "jobs-in-" not in page.url.lower():
                     fallback_url = build_naukri_search_url(kw_query, loc_clean, exp_int)
                     self.activity = f"Navigating to Naukri search results for '{kw_query}' in '{loc_clean}'..."
@@ -1141,17 +1003,11 @@ class NaukriSessionWorker:
                     self.pages_scanned += 1
 
                     if found:
-<<<<<<< HEAD
-                        for job in found:
-                            self.raw_collected[job.apply_link] = job
-                        self.db.upsert_jobs(found)
-=======
                         await self._enrich_jobs_hr_contacts(ctx, found, max_fetch=8)
                         for job in found:
                             self.raw_collected[job.apply_link] = job
                         self.db.upsert_jobs(found)
                         self.hr_db.upsert_hr_from_jobs(found, search_keywords=criteria.keywords)
->>>>>>> main
                         self.export_naukri_excel(criteria)
                         self.activity = (
                             f"'{kw_query}' p.{page_no}: +{len(found)} jobs | Total: {len(self.raw_collected)} "
@@ -1199,14 +1055,10 @@ class NaukriSessionWorker:
 
     def status_snapshot(self) -> dict:
         return {
-<<<<<<< HEAD
-            "login_window_open": self.login_window_open,
-=======
             "headless_mode": self.headless_mode,
             "desktop_display_available": _has_desktop_display(),
             "login_window_open": self.login_window_open,
             "otp_required": self.otp_required,
->>>>>>> main
             "account_accessible": self.account_accessible,
             "account_name": self.account_name,
             "search_state": self.search_state,
@@ -1216,10 +1068,7 @@ class NaukriSessionWorker:
             "raw_count": len(self.raw_collected),
             "matched_count": self.matched_count,
             "unmatched_count": self.unmatched_count,
-<<<<<<< HEAD
-=======
             "hr_contacts_count": self.hr_db.get_stats()["total_hr_contacts"],
->>>>>>> main
             "last_excel_path": self.last_excel_path,
             "last_error": self.last_error,
         }

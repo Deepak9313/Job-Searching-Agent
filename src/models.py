@@ -56,10 +56,7 @@ class JobListing:
     matched_skills: list[str] = field(default_factory=list)
     relevance_score: float = 0.0
     is_remote_india: bool = False
-<<<<<<< HEAD
-=======
     hr_contact: str = ""
->>>>>>> main
 
     def posted_sort_key(self) -> datetime:
         """Return timezone-aware UTC datetime for fresh-to-old sorting."""

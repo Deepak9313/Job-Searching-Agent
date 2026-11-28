@@ -40,10 +40,6 @@
   "include_linkedin": true,
   "include_career_pages": true,
   "include_aggregators": true,
-<<<<<<< HEAD
-  "email_enabled": true,
-=======
   "email_enabled": false,
->>>>>>> main
   "email_to": "dr636929@gmail.com"
 }

@@ -46,10 +46,7 @@ def _write_jobs_sheet(
     ]
     if include_reason_col:
         headers.append("Filter Reason")
-<<<<<<< HEAD
-=======
     headers.append("HR Email / Contact")
->>>>>>> main
 
     header_fill = PatternFill(start_color=header_color, end_color=header_color, fill_type="solid")
     header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
@@ -100,10 +97,7 @@ def _write_jobs_sheet(
         ]
         if include_reason_col:
             row_values.append(reason or "Unmatched")
-<<<<<<< HEAD
-=======
         row_values.append(job.hr_contact or "-")
->>>>>>> main
 
         ws.append(row_values)
         ws.row_dimensions[row_num].height = 46
@@ -133,10 +127,7 @@ def _write_jobs_sheet(
     col_widths = [6, 30, 26, 22, 52, 42, 22, 14, 28, 12, 22, 20]
     if include_reason_col:
         col_widths.append(30)
-<<<<<<< HEAD
-=======
     col_widths.append(34)
->>>>>>> main
     for col_idx, width in enumerate(col_widths, start=1):
         ws.column_dimensions[get_column_letter(col_idx)].width = width
 
@@ -222,8 +213,6 @@ def export_jobs_to_excel(
     latest_file = out_path / latest_filename
     shutil.copyfile(target_file, latest_file)
     return target_file
-<<<<<<< HEAD
-=======
 
 
 def export_hr_contacts_to_excel(
@@ -353,4 +342,3 @@ def export_hr_contacts_to_excel(
     latest_file = out_path / latest_filename
     shutil.copyfile(target_file, latest_file)
     return target_file
->>>>>>> main

@@ -5,16 +5,12 @@ from openpyxl import load_workbook
 
 from src.database import JobDatabase
 from src.models import JobListing, SearchCriteria
-<<<<<<< HEAD
-from src.naukri_session_worker import NaukriSessionWorker, build_naukri_search_url, parse_naukri_dom_html
-=======
 from src.naukri_session_worker import (
     NaukriSessionWorker,
     build_naukri_search_url,
     parse_cookie_input,
     parse_naukri_dom_html,
 )
->>>>>>> main
 from src.web_app import app
 
 
@@ -100,8 +96,6 @@ def test_naukri_api_requires_login_check(tmp_path: Path, monkeypatch):
     # Starting search before verifying login must reject cleanly
     res = client.post("/api/naukri/start", json={"keywords": "Python", "location": "Gurugram", "experience_years": 3})
     assert res.status_code == 400
-<<<<<<< HEAD
-=======
 
 
 def test_parse_naukri_dom_skips_jobs_older_than_45_days():
@@ -230,4 +224,3 @@ def test_naukri_mobile_normalization_and_validation(tmp_path: Path):
         assert resp.json()["otp_required"] is False
     finally:
         web_app.naukri_worker = old_worker
->>>>>>> main

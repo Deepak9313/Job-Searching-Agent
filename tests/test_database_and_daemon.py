@@ -1,17 +1,10 @@
-<<<<<<< HEAD
-from datetime import datetime, timezone
-=======
 from datetime import datetime, timedelta, timezone
->>>>>>> main
 from pathlib import Path
 import asyncio
 
 from src.agent import export_from_sqlite
 from src.background_worker import BackgroundCrawlerDaemon
-<<<<<<< HEAD
-=======
 from src.crawlers.base import is_job_within_max_age, parse_posted_datetime
->>>>>>> main
 from src.database import JobDatabase
 from src.models import CompanyEntry, JobListing, SearchCriteria
 
@@ -85,8 +78,6 @@ def test_daemon_start_pause_resume_stop(tmp_path: Path):
         assert daemon.state == "stopped"
 
     asyncio.run(_run())
-<<<<<<< HEAD
-=======
 
 
 def test_sqlite_rejects_and_prunes_jobs_older_than_45_days(tmp_path: Path):
@@ -122,4 +113,3 @@ def test_sqlite_rejects_and_prunes_jobs_older_than_45_days(tmp_path: Path):
 
     assert is_job_within_max_age(parse_posted_datetime("1.5 months ago", now=now), now=now) is True
     assert is_job_within_max_age(parse_posted_datetime("2 months ago", now=now), now=now) is False
->>>>>>> main
