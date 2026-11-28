@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+data/resumes/*
+!data/resumes/.gitkeep
+data/cache/*
+!data/cache/.gitkeep
+data/naukri_browser_profile/
+data/*.db
+data/*.db-wal
+data/*.db-shm
+output/*.xlsx
+!output/.gitkeep
+.env
+*.log

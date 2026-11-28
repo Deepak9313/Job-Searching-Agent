@@ -1,0 +1,1529 @@
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import shutil
+import time
+
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from pydantic import BaseModel
+
+from src.agent import (
+    BASE_DIR,
+    DEFAULT_OUTPUT_DIR,
+    export_from_sqlite,
+    load_profile,
+    run_job_search,
+    save_profile,
+)
+from src.background_worker import BackgroundCrawlerDaemon
+from src.company_registry import (
+    DEFAULT_COMPANIES_CSV,
+    merge_companies_into_registry,
+    parse_uploaded_company_file,
+)
+from src.database import DEFAULT_DB_PATH, JobDatabase
+from src.models import CompanyEntry, SearchCriteria
+from src.naukri_session_worker import NaukriSessionWorker
+from src.resume_parser import parse_resume
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+db = JobDatabase(DEFAULT_DB_PATH)
+daemon = BackgroundCrawlerDaemon(db=db, batch_size=25, max_concurrency=25)
+naukri_worker = NaukriSessionWorker(db=db, output_dir=DEFAULT_OUTPUT_DIR)
+
+RESUME_DIR = BASE_DIR / "data" / "resumes"
+RESUME_DIR.mkdir(parents=True, exist_ok=True)
+
+_RUN_STATE: dict = {
+    "running": False,
+    "status": "Idle",
+    "phase": "Idle",
+    "percent": 0,
+    "elapsed_seconds": 0.0,
+    "started_at": 0.0,
+    "companies_done": 0,
+    "companies_total": 0,
+    "jobs_found": 0,
+    "source_counts": {},
+    "logs": [],
+    "last_result": None,
+    "error": "",
+}
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    db.seed_from_csv(DEFAULT_COMPANIES_CSV)
+    if db.get_state("daemon_paused", "false") != "true":
+        daemon.start()
+    else:
+        daemon.state = "paused"
+        daemon.activity = "Paused (click Resume to continue crawling)."
+    try:
+        yield
+    finally:
+        await daemon.stop()
+        await naukri_worker.shutdown()
+
+
+app = FastAPI(title="India Job Hunting Agent", version="2.1.0", lifespan=lifespan)
+
+
+class SearchRequest(BaseModel):
+    keywords: str
+    location: str = "India"
+    experience_years: float = 0.0
+    resume_skills: str = ""
+    resume_path: str = ""
+    max_companies: int = 5000
+    min_score: float = 20.0
+    include_naukri: bool = True
+    include_linkedin: bool = True
+    include_career_pages: bool = True
+    include_aggregators: bool = True
+    send_email: bool = False
+    email_to: str = ""
+
+
+@app.get("/", response_class=HTMLResponse)
+async def dashboard() -> str:
+    db.seed_from_csv(DEFAULT_COMPANIES_CSV)
+    profile = load_profile()
+    stats = db.get_stats()
+    kw_str = ", ".join(profile.get("keywords", []))
+    skills_str = ", ".join(profile.get("resume_skills", []))
+    loc_str = profile.get("location", "Bengaluru, India")
+    exp_val = profile.get("experience_years", 2.0)
+    resume_path = profile.get("resume_path", "")
+    email_to = profile.get("email_to", "")
+    max_comp = profile.get("max_companies", 5000)
+    naukri_checked = "checked" if profile.get("include_naukri", True) else ""
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>India Job Hunting Agent</title>
+  <style>
+    :root {{
+      --bg: #070b14;
+      --bg-soft: #0d1526;
+      --card: rgba(17, 25, 43, 0.88);
+      --card-solid: #11192b;
+      --border: rgba(148, 163, 184, 0.16);
+      --border-strong: rgba(56, 189, 248, 0.35);
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-2: #6366f1;
+      --success: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --shadow: 0 18px 45px rgba(0, 0, 0, 0.45);
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      font-family: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
+      background:
+        radial-gradient(circle at 15% 10%, rgba(56, 189, 248, 0.14), transparent 36%),
+        radial-gradient(circle at 85% 15%, rgba(99, 102, 241, 0.14), transparent 40%),
+        var(--bg);
+      color: var(--text);
+      line-height: 1.55;
+      min-height: 100vh;
+    }}
+    @keyframes fadeUp {{
+      from {{ opacity: 0; transform: translateY(12px); }}
+      to {{ opacity: 1; transform: translateY(0); }}
+    }}
+    @keyframes slideInRight {{
+      from {{ opacity: 0; transform: translateX(34px) scale(0.97); }}
+      to {{ opacity: 1; transform: translateX(0) scale(1); }}
+    }}
+    @keyframes pulseDot {{
+      0%, 100% {{ transform: scale(1); opacity: 1; }}
+      50% {{ transform: scale(1.45); opacity: 0.45; }}
+    }}
+    @keyframes spin {{
+      to {{ transform: rotate(360deg); }}
+    }}
+    @keyframes shimmer {{
+      0% {{ background-position: -200% 0; }}
+      100% {{ background-position: 200% 0; }}
+    }}
+    .container {{
+      max-width: 1260px;
+      margin: 0 auto;
+      padding: 26px 20px 90px;
+    }}
+    header {{
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 14px;
+      margin-bottom: 20px;
+      animation: fadeUp 0.35s ease both;
+    }}
+    .brand h1 {{
+      margin: 0;
+      font-size: 1.75rem;
+      letter-spacing: -0.02em;
+      background: linear-gradient(90deg, #f8fafc, #7dd3fc);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }}
+    .brand small {{ color: var(--muted); font-size: 0.88rem; }}
+    .header-badges {{ display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }}
+    .badge {{
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      background: rgba(14, 165, 233, 0.14);
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      color: #7dd3fc;
+      padding: 5px 12px;
+      border-radius: 999px;
+      font-size: 0.8rem;
+      font-weight: 600;
+    }}
+    .badge-running {{
+      background: rgba(34, 197, 94, 0.15);
+      border-color: rgba(34, 197, 94, 0.35);
+      color: #86efac;
+    }}
+    .badge-paused {{
+      background: rgba(245, 158, 11, 0.16);
+      border-color: rgba(245, 158, 11, 0.38);
+      color: #fde68a;
+    }}
+    .badge-stopped {{
+      background: rgba(239, 68, 68, 0.16);
+      border-color: rgba(239, 68, 68, 0.38);
+      color: #fca5a5;
+    }}
+    .dot {{
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: currentColor;
+      display: inline-block;
+    }}
+    .badge-running .dot {{ animation: pulseDot 1.4s infinite ease-in-out; }}
+    .daemon-bar {{
+      background: linear-gradient(135deg, rgba(23, 37, 84, 0.72), rgba(17, 25, 43, 0.92));
+      backdrop-filter: blur(12px);
+      border: 1px solid rgba(56, 189, 248, 0.25);
+      border-radius: 16px;
+      padding: 18px 22px;
+      margin-bottom: 22px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 16px;
+      box-shadow: var(--shadow);
+      animation: fadeUp 0.4s ease both;
+    }}
+    .metric-strip {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-top: 10px;
+    }}
+    .metric-chip {{
+      background: rgba(7, 11, 20, 0.65);
+      border: 1px solid var(--border);
+      padding: 6px 12px;
+      border-radius: 10px;
+      font-size: 0.82rem;
+      color: var(--muted);
+    }}
+    .metric-chip strong {{ color: var(--text); font-size: 0.92rem; margin-left: 4px; }}
+    .grid {{
+      display: grid;
+      grid-template-columns: 1.2fr 0.8fr;
+      gap: 20px;
+      animation: fadeUp 0.48s ease both;
+    }}
+    @media (max-width: 920px) {{
+      .grid {{ grid-template-columns: 1fr; }}
+    }}
+    .card {{
+      background: var(--card);
+      backdrop-filter: blur(12px);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 22px;
+      box-shadow: var(--shadow);
+      transition: border-color 0.2s ease, transform 0.2s ease;
+    }}
+    .card:hover {{ border-color: rgba(148, 163, 184, 0.28); }}
+    .card h2 {{
+      margin: 0 0 14px;
+      font-size: 1.05rem;
+      font-weight: 650;
+      color: #e0f2fe;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }}
+    .step-num {{
+      width: 24px;
+      height: 24px;
+      border-radius: 7px;
+      background: linear-gradient(135deg, var(--accent), var(--accent-2));
+      color: #070b14;
+      font-size: 0.78rem;
+      font-weight: 800;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }}
+    label {{
+      display: block;
+      font-size: 0.82rem;
+      color: var(--muted);
+      margin-bottom: 5px;
+      margin-top: 12px;
+      font-weight: 500;
+    }}
+    input[type="text"], input[type="number"], input[type="email"], textarea {{
+      width: 100%;
+      background: rgba(7, 11, 20, 0.78);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 13px;
+      font-size: 0.93rem;
+      transition: border-color 0.18s ease, box-shadow 0.18s ease;
+      outline: none;
+    }}
+    input:focus, textarea:focus {{
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.15);
+    }}
+    input[type="file"] {{
+      width: 100%;
+      padding: 10px;
+      background: rgba(7, 11, 20, 0.65);
+      border: 1px dashed var(--border-strong);
+      border-radius: 10px;
+      color: var(--muted);
+      font-size: 0.86rem;
+      cursor: pointer;
+    }}
+    textarea {{ min-height: 68px; resize: vertical; }}
+    .row {{
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }}
+    .checks {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      margin-top: 14px;
+      font-size: 0.88rem;
+    }}
+    .checks label {{
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin: 0;
+      color: var(--text);
+      cursor: pointer;
+    }}
+    .btn {{
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      border: 1px solid transparent;
+      border-radius: 10px;
+      padding: 10px 16px;
+      font-size: 0.9rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: transform 0.14s ease, box-shadow 0.18s ease, background 0.18s ease, opacity 0.15s ease;
+      text-decoration: none;
+    }}
+    .btn:active:not(:disabled) {{ transform: translateY(1px) scale(0.99); }}
+    .btn-primary {{
+      background: linear-gradient(135deg, #0284c7, #4f46e5);
+      color: #fff;
+      box-shadow: 0 8px 20px rgba(37, 99, 235, 0.28);
+    }}
+    .btn-primary:hover:not(:disabled) {{ box-shadow: 0 10px 24px rgba(56, 189, 248, 0.35); transform: translateY(-1px); }}
+    .btn-secondary {{
+      background: rgba(30, 41, 59, 0.9);
+      border-color: var(--border);
+      color: var(--text);
+    }}
+    .btn-secondary:hover:not(:disabled) {{ background: rgba(51, 65, 85, 0.95); }}
+    .btn-success {{
+      background: linear-gradient(135deg, #16a34a, #0d9488);
+      color: #fff;
+    }}
+    .btn-success:hover:not(:disabled) {{ transform: translateY(-1px); box-shadow: 0 8px 18px rgba(22, 163, 74, 0.28); }}
+    .btn-warn {{
+      background: rgba(180, 83, 9, 0.9);
+      border-color: rgba(245, 158, 11, 0.35);
+      color: #fff;
+    }}
+    .btn-warn:hover:not(:disabled) {{ background: #b45309; }}
+    .btn:disabled {{ opacity: 0.48; cursor: not-allowed; }}
+    .actions {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 16px;
+    }}
+    .pill-wrap {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 10px;
+    }}
+    .pill {{
+      background: rgba(56, 189, 248, 0.1);
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      color: #bae6fd;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 0.76rem;
+      animation: fadeUp 0.22s ease both;
+    }}
+    .status-box {{
+      margin-top: 14px;
+      padding: 11px 14px;
+      border-radius: 10px;
+      background: rgba(7, 11, 20, 0.72);
+      border: 1px solid var(--border);
+      font-size: 0.87rem;
+      color: #cbd5e1;
+    }}
+    .tabs-bar {{
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 12px;
+    }}
+    .tabs {{
+      display: inline-flex;
+      background: rgba(7, 11, 20, 0.75);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 4px;
+      gap: 4px;
+    }}
+    .tab-btn {{
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      padding: 8px 15px;
+      border-radius: 8px;
+      font-size: 0.88rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: 0.16s ease;
+    }}
+    .tab-btn.active {{
+      background: rgba(56, 189, 248, 0.18);
+      color: #e0f2fe;
+    }}
+    table {{
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 8px;
+      font-size: 0.86rem;
+    }}
+    th, td {{
+      text-align: left;
+      padding: 11px 10px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }}
+    th {{
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }}
+    tbody tr {{ transition: background 0.14s ease; }}
+    tbody tr:hover {{ background: rgba(56, 189, 248, 0.05); }}
+    a.apply-link {{
+      color: var(--accent);
+      font-weight: 600;
+      text-decoration: none;
+    }}
+    a.apply-link:hover {{ text-decoration: underline; }}
+
+    /* Top-Right Detailed Progress & Notification Toast Stack */
+    .toast-stack {{
+      position: fixed;
+      right: 22px;
+      top: 20px;
+      width: 425px;
+      max-width: calc(100vw - 28px);
+      z-index: 9999;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      pointer-events: none;
+    }}
+    .toast-card {{
+      pointer-events: auto;
+      background: rgba(15, 23, 42, 0.96);
+      backdrop-filter: blur(16px);
+      border: 1px solid rgba(56, 189, 248, 0.42);
+      border-radius: 16px;
+      padding: 16px 18px;
+      box-shadow: 0 22px 50px rgba(0, 0, 0, 0.65);
+      animation: slideInRight 0.28s cubic-bezier(0.16, 1, 0.3, 1) both;
+    }}
+    .toast-card.toast-done {{ border-color: rgba(34, 197, 94, 0.55); }}
+    .toast-card.toast-error {{ border-color: rgba(239, 68, 68, 0.55); }}
+    .toast-head {{
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }}
+    .toast-title-wrap {{
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }}
+    .spinner {{
+      width: 18px;
+      height: 18px;
+      border: 2.5px solid rgba(56, 189, 248, 0.25);
+      border-top-color: #38bdf8;
+      border-radius: 50%;
+      animation: spin 0.75s linear infinite;
+      flex-shrink: 0;
+    }}
+    .toast-close {{
+      background: transparent;
+      border: none;
+      color: var(--muted);
+      cursor: pointer;
+      font-size: 1rem;
+      padding: 2px 6px;
+      border-radius: 6px;
+    }}
+    .toast-close:hover {{ background: rgba(148, 163, 184, 0.14); color: var(--text); }}
+    .progress-track {{
+      width: 100%;
+      height: 8px;
+      border-radius: 999px;
+      background: rgba(148, 163, 184, 0.16);
+      overflow: hidden;
+      margin: 11px 0 8px;
+    }}
+    .progress-fill {{
+      height: 100%;
+      width: 0%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #0ea5e9, #6366f1, #38bdf8);
+      background-size: 200% 100%;
+      animation: shimmer 2s linear infinite;
+      transition: width 0.28s ease;
+    }}
+    .progress-fill.done {{
+      background: linear-gradient(90deg, #22c55e, #10b981);
+      animation: none;
+    }}
+    .toast-meta {{
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.78rem;
+      color: var(--muted);
+      margin-bottom: 8px;
+    }}
+    .toast-sources {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 10px;
+    }}
+    .src-chip {{
+      background: rgba(30, 41, 59, 0.85);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 3px 8px;
+      font-size: 0.75rem;
+      color: #cbd5e1;
+    }}
+    .src-chip strong {{ color: #7dd3fc; }}
+    .toast-logs {{
+      background: rgba(7, 11, 20, 0.78);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 10px;
+      max-height: 155px;
+      overflow-y: auto;
+      font-size: 0.77rem;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }}
+    .log-row {{
+      display: flex;
+      gap: 7px;
+      align-items: flex-start;
+      color: #cbd5e1;
+    }}
+    .log-time {{ color: #64748b; font-variant-numeric: tabular-nums; flex-shrink: 0; }}
+    .mini-toast {{
+      pointer-events: auto;
+      background: rgba(15, 23, 42, 0.95);
+      border: 1px solid rgba(56, 189, 248, 0.4);
+      border-radius: 12px;
+      padding: 11px 14px;
+      font-size: 0.85rem;
+      box-shadow: 0 14px 32px rgba(0,0,0,0.5);
+      animation: slideInRight 0.25s ease both;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+    }}
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">
+        <h1>India Job Hunting Agent</h1>
+        <small>Continuous SQLite Career Crawler • Automatic Company Discovery • Freshest-First Excel</small>
+      </div>
+      <div class="header-badges">
+        <span class="badge">India Region Only</span>
+        <span class="badge" id="company-badge">{stats['total_companies']} Companies in SQLite</span>
+      </div>
+    </header>
+
+    <div class="daemon-bar">
+      <div style="flex: 1; min-width: 280px;">
+        <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+          <strong style="font-size:1.02rem;">Background Career-Page Crawler &amp; Discovery</strong>
+          <span class="badge badge-running" id="daemon-state-pill"><span class="dot"></span>RUNNING</span>
+        </div>
+        <div id="daemon-activity" style="margin-top:6px; font-size:0.88rem; color:#bae6fd;">Initializing...</div>
+        <div class="metric-strip">
+          <div class="metric-chip">Companies in DB<strong id="m-total-comp">{stats['total_companies']}</strong></div>
+          <div class="metric-chip">Auto-Discovered<strong id="m-disc-comp">{stats['discovered_companies']}</strong></div>
+          <div class="metric-chip">Crawled<strong id="m-crawled-comp">{stats['crawled_companies']}</strong></div>
+          <div class="metric-chip">Jobs Indexed<strong id="m-total-jobs">{stats['total_jobs_indexed']}</strong></div>
+        </div>
+      </div>
+      <div style="display:flex; gap:10px; flex-wrap:wrap;">
+        <button class="btn btn-warn" id="pause-btn" onclick="pauseDaemon()">Pause Crawler</button>
+        <button class="btn btn-success" id="resume-btn" onclick="resumeDaemon()">Resume Crawler</button>
+      </div>
+    </div>
+
+    <div class="daemon-bar" style="background: linear-gradient(135deg, rgba(49, 46, 129, 0.45), rgba(17, 25, 43, 0.92)); border-color: rgba(129, 140, 248, 0.3);">
+      <div style="flex: 1; min-width: 280px;">
+        <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+          <strong style="font-size:1.02rem;">Naukri.com Authenticated Background Search (Separate Excel)</strong>
+          <span class="badge badge-paused" id="naukri-auth-pill">LOGIN REQUIRED</span>
+          <span class="badge badge-stopped" id="naukri-run-pill">IDLE</span>
+        </div>
+        <div id="naukri-activity" style="margin-top:6px; font-size:0.88rem; color:#c7d2fe;">Step 1: Open Naukri Login to sign in manually, Step 2: Test Account Access, Step 3: Start continuous search until Stop.</div>
+        <div class="metric-strip">
+          <div class="metric-chip">Pages<strong id="n-pages">0</strong></div>
+          <div class="metric-chip">Collected<strong id="n-raw">0</strong></div>
+          <div class="metric-chip">Matched<strong id="n-matched">0</strong></div>
+          <div class="metric-chip">Unfiltered<strong id="n-unmatched">0</strong></div>
+        </div>
+      </div>
+      <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        <button class="btn btn-secondary" onclick="naukriOpenLogin()">1. Open Naukri Login</button>
+        <button class="btn btn-secondary" onclick="naukriTestAccess()">2. Test Account Access</button>
+        <button class="btn btn-primary" id="naukri-start-btn" onclick="naukriStartSearch()">3. Start Naukri Search</button>
+        <button class="btn btn-warn" id="naukri-stop-btn" onclick="naukriStopSearch()" disabled>Stop &amp; Export Naukri Excel</button>
+        <a class="btn btn-success" id="naukri-dl-btn" href="/api/naukri/download-latest" style="display:none;">Download Naukri Excel</a>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <h2><span class="step-num">1</span> Search Criteria (Keywords, Location, Experience)</h2>
+        <label for="keywords">Keywords / Target Roles (comma-separated)</label>
+        <input type="text" id="keywords" value="{kw_str}" placeholder="e.g. Python, Backend Engineer, FastAPI, SDE-2" />
+
+        <div class="row">
+          <div>
+            <label for="location">India Location</label>
+            <input type="text" id="location" value="{loc_str}" placeholder="e.g. Gurugram, Bengaluru, Remote India" />
+          </div>
+          <div>
+            <label for="experience">Experience (Years)</label>
+            <input type="number" id="experience" step="0.5" min="0" max="40" value="{exp_val}" />
+          </div>
+        </div>
+
+        <label for="resume_skills">Desired Key Skills (auto-extracted from resume, editable)</label>
+        <textarea id="resume_skills" placeholder="Upload your resume on the right or type skills...">{skills_str}</textarea>
+        <div class="pill-wrap" id="skill-pills"></div>
+
+        <div class="row">
+          <div>
+            <label for="max_companies">Max Companies to Scan (up to 5000)</label>
+            <input type="number" id="max_companies" min="1" max="5000" value="{max_comp}" />
+          </div>
+          <div>
+            <label for="email_to">Morning Report Email (optional)</label>
+            <input type="email" id="email_to" value="{email_to}" placeholder="you@gmail.com" />
+          </div>
+        </div>
+
+        <div class="checks">
+          <label><input type="checkbox" id="inc_careers" checked /> Career Pages (SQLite)</label>
+          <label><input type="checkbox" id="inc_linkedin" checked /> LinkedIn India</label>
+          <label><input type="checkbox" id="inc_aggs" checked /> Remote/India Boards</label>
+          <label><input type="checkbox" id="inc_naukri" {naukri_checked} /> Naukri.com</label>
+          <label><input type="checkbox" id="send_email" /> Email Excel After Run</label>
+        </div>
+
+        <div class="actions">
+          <button class="btn btn-success" onclick="exportFromSqlite()">Instant Excel from SQLite DB</button>
+          <button class="btn btn-primary" id="run-btn" onclick="startSearch()">Live Crawl + DB &amp; Create Excel</button>
+          <button class="btn btn-secondary" onclick="saveProfileOnly()">Save Morning Profile</button>
+          <a class="btn btn-secondary" id="download-btn" href="/api/download-latest" style="display:none;">Download Latest Excel (.xlsx)</a>
+        </div>
+
+        <div class="status-box" id="status-box">Ready. Live crawl progress will appear in the detailed toast on the top-right.</div>
+      </div>
+
+      <div class="card">
+        <h2><span class="step-num">2</span> Resume Skills &amp; SQLite Company Registry</h2>
+        <label for="resume_file">Upload Resume (PDF, DOCX, or TXT)</label>
+        <input type="file" id="resume_file" accept=".pdf,.docx,.txt,.md" />
+        <div class="actions" style="margin-top: 10px;">
+          <button class="btn btn-secondary" onclick="uploadResume()">Extract Skills from Resume</button>
+        </div>
+        <small style="color: var(--muted); display:block; margin-top:8px;">Current resume: <span id="resume-path">{resume_path or 'None'}</span></small>
+
+        <hr style="border-color: var(--border); margin: 18px 0;" />
+
+        <label for="company_file">Optional: Import Extra Companies (CSV/JSON) into SQLite</label>
+        <input type="file" id="company_file" accept=".csv,.json" />
+        <div class="actions" style="margin-top: 10px;">
+          <button class="btn btn-secondary" onclick="uploadCompanies()">Import into SQLite</button>
+        </div>
+        <div class="status-box" id="upload-status">Companies &amp; career URLs are managed automatically in <code>data/jobs_hunter.db</code> via ATS probing, Wikidata, and job-board discovery.</div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-top: 22px; animation: fadeUp 0.56s ease both;">
+      <div class="tabs-bar">
+        <div class="tabs">
+          <button class="tab-btn active" id="tab-jobs-btn" onclick="switchTab('jobs')">Fresh India Job Results</button>
+          <button class="tab-btn" id="tab-comp-btn" onclick="switchTab('companies')">SQLite Company Directory</button>
+        </div>
+        <div id="comp-search-wrap" style="display:none; gap:8px;">
+          <input type="text" id="comp-search" placeholder="Search company, city, ATS..." style="width:240px;" oninput="loadCompaniesPreview()" />
+          <button class="btn btn-secondary" onclick="loadCompaniesPreview()">Refresh</button>
+        </div>
+      </div>
+
+      <div id="panel-jobs">
+        <div id="source-summary" style="color: var(--muted); font-size: 0.85rem; margin-bottom: 8px;"></div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>Title / Designation</th>
+                <th>Company</th>
+                <th>Location</th>
+                <th>Exp</th>
+                <th>Matched Skills</th>
+                <th>Score</th>
+                <th>Source</th>
+                <th>Posted</th>
+                <th>Apply</th>
+              </tr>
+            </thead>
+            <tbody id="results-body">
+              <tr><td colspan="9" style="color: var(--muted);">Click "Instant Excel from SQLite DB" or "Live Crawl + DB &amp; Create Excel" to preview matched jobs.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="panel-companies" style="display:none;">
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>Company</th>
+                <th>Career Page URL</th>
+                <th>ATS</th>
+                <th>India City</th>
+                <th>Discovered Via</th>
+                <th>Jobs Found</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="companies-body">
+              <tr><td colspan="7" style="color: var(--muted);">Loading SQLite company registry...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Right-End Detailed Progress & Notification Toast Stack -->
+  <div class="toast-stack" id="toast-stack">
+    <div class="toast-card" id="search-progress-toast" style="display:none;">
+      <div class="toast-head">
+        <div class="toast-title-wrap">
+          <div class="spinner" id="toast-spinner"></div>
+          <div>
+            <div style="font-weight:700; font-size:0.94rem;" id="toast-title">Job Hunting in Progress</div>
+            <div style="font-size:0.77rem; color:var(--accent);" id="toast-phase">Initializing</div>
+          </div>
+        </div>
+        <div style="display:flex; align-items:center; gap:6px;">
+          <span class="badge" id="toast-pct" style="padding:3px 8px; font-size:0.75rem;">0%</span>
+          <button class="toast-close" onclick="toggleToastLogs()" title="Minimize/Expand">▾</button>
+          <button class="toast-close" onclick="dismissProgressToast()" title="Close">✕</button>
+        </div>
+      </div>
+
+      <div class="progress-track">
+        <div class="progress-fill" id="toast-progress-fill"></div>
+      </div>
+
+      <div class="toast-meta">
+        <span id="toast-detail" style="color:#e2e8f0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:295px;">Starting...</span>
+        <span id="toast-elapsed" style="font-variant-numeric:tabular-nums;">0.0s</span>
+      </div>
+
+      <div class="toast-sources" id="toast-sources"></div>
+
+      <div class="toast-logs" id="toast-logs"></div>
+
+      <div id="toast-actions" style="display:none; margin-top:10px; justify-content:space-between; align-items:center; gap:8px;">
+        <span id="toast-summary-text" style="font-size:0.8rem; color:#86efac;"></span>
+        <a class="btn btn-success" href="/api/download-latest" style="padding:7px 12px; font-size:0.82rem;">Download Excel</a>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let _logsExpanded = true;
+    let _pollTimer = null;
+
+    function switchTab(tab) {{
+      const isJobs = tab === 'jobs';
+      document.getElementById('panel-jobs').style.display = isJobs ? 'block' : 'none';
+      document.getElementById('panel-companies').style.display = isJobs ? 'none' : 'block';
+      document.getElementById('comp-search-wrap').style.display = isJobs ? 'none' : 'flex';
+      document.getElementById('tab-jobs-btn').classList.toggle('active', isJobs);
+      document.getElementById('tab-comp-btn').classList.toggle('active', !isJobs);
+      if (!isJobs) loadCompaniesPreview();
+    }}
+
+    function showMiniToast(text, kind = 'info') {{
+      const stack = document.getElementById('toast-stack');
+      const el = document.createElement('div');
+      el.className = 'mini-toast';
+      if (kind === 'success') el.style.borderColor = 'rgba(34, 197, 94, 0.55)';
+      if (kind === 'warn') el.style.borderColor = 'rgba(245, 158, 11, 0.55)';
+      if (kind === 'error') el.style.borderColor = 'rgba(239, 68, 68, 0.55)';
+      el.innerHTML = `<span>${{text}}</span><button class="toast-close" onclick="this.parentElement.remove()">✕</button>`;
+      stack.prepend(el);
+      setTimeout(() => {{ if (el.parentElement) el.remove(); }}, 4500);
+    }}
+
+    function toggleToastLogs() {{
+      _logsExpanded = !_logsExpanded;
+      document.getElementById('toast-logs').style.display = _logsExpanded ? 'flex' : 'none';
+    }}
+
+    function dismissProgressToast() {{
+      document.getElementById('search-progress-toast').style.display = 'none';
+    }}
+
+    function renderSkillPills() {{
+      const raw = document.getElementById('resume_skills').value;
+      const pills = raw.split(',').map(s => s.trim()).filter(Boolean);
+      document.getElementById('skill-pills').innerHTML = pills.map(s => `<span class="pill">${{s}}</span>`).join('');
+    }}
+    renderSkillPills();
+    document.getElementById('resume_skills').addEventListener('input', renderSkillPills);
+
+    async function refreshDaemonStatus() {{
+      try {{
+        const resp = await fetch('/api/daemon/status');
+        const d = await resp.json();
+        const pill = document.getElementById('daemon-state-pill');
+        const st = d.state || 'stopped';
+        pill.innerHTML = `<span class="dot"></span>${{st.toUpperCase()}}`;
+        pill.className = 'badge badge-' + st;
+        document.getElementById('daemon-activity').innerText = d.activity || 'Idle';
+        document.getElementById('m-total-comp').innerText = d.total_companies ?? 0;
+        document.getElementById('m-disc-comp').innerText = d.discovered_companies ?? 0;
+        document.getElementById('m-crawled-comp').innerText = d.crawled_companies ?? 0;
+        document.getElementById('m-total-jobs').innerText = d.total_jobs_indexed ?? 0;
+        document.getElementById('company-badge').innerText = `${{d.total_companies ?? 0}} Companies in SQLite`;
+        document.getElementById('pause-btn').disabled = (st !== 'running');
+        document.getElementById('resume-btn').disabled = (st === 'running');
+      }} catch (e) {{}}
+    }}
+    refreshDaemonStatus();
+    setInterval(refreshDaemonStatus, 2500);
+
+    async function pauseDaemon() {{
+      await fetch('/api/daemon/pause', {{ method: 'POST' }});
+      refreshDaemonStatus();
+      showMiniToast('Background crawler paused.', 'warn');
+    }}
+
+    async function resumeDaemon() {{
+      await fetch('/api/daemon/resume', {{ method: 'POST' }});
+      refreshDaemonStatus();
+      showMiniToast('Background crawler resumed.', 'success');
+    }}
+
+    async function loadCompaniesPreview() {{
+      const q = encodeURIComponent(document.getElementById('comp-search').value || '');
+      const resp = await fetch(`/api/companies?limit=40&search=${{q}}`);
+      const data = await resp.json();
+      const tbody = document.getElementById('companies-body');
+      const items = data.companies || [];
+      if (!items.length) {{
+        tbody.innerHTML = '<tr><td colspan="7" style="color:var(--muted);">No matching companies in SQLite yet.</td></tr>';
+        return;
+      }}
+      tbody.innerHTML = items.map(c => `
+        <tr>
+          <td><strong>${{c.name}}</strong></td>
+          <td><a class="apply-link" href="${{c.career_url}}" target="_blank" rel="noopener">${{c.career_url}}</a></td>
+          <td>${{c.ats_type}}</td>
+          <td>${{c.hq_india_city || '-'}}</td>
+          <td>${{c.source_discovered}}</td>
+          <td>${{c.jobs_found_count}}</td>
+          <td>${{c.status}}</td>
+        </tr>
+      `).join('');
+    }}
+
+    async function uploadResume() {{
+      const fileInput = document.getElementById('resume_file');
+      if (!fileInput.files.length) {{ showMiniToast('Select a PDF, DOCX, or TXT resume first.', 'warn'); return; }}
+      const fd = new FormData();
+      fd.append('file', fileInput.files[0]);
+      document.getElementById('upload-status').innerText = 'Extracting skills from resume...';
+      const resp = await fetch('/api/upload-resume', {{ method: 'POST', body: fd }});
+      const data = await resp.json();
+      if (!resp.ok) {{
+        document.getElementById('upload-status').innerText = 'Error: ' + (data.detail || 'Upload failed');
+        showMiniToast('Resume upload failed', 'error');
+        return;
+      }}
+      document.getElementById('resume_skills').value = (data.skills || []).join(', ');
+      document.getElementById('resume-path').innerText = data.resume_path || '';
+      if (data.experience_hint !== null && data.experience_hint !== undefined) {{
+        document.getElementById('experience').value = data.experience_hint;
+      }}
+      renderSkillPills();
+      document.getElementById('upload-status').innerText = `Extracted ${{data.skills.length}} key skills from resume!`;
+      showMiniToast(`Extracted ${{data.skills.length}} key skills from resume.`, 'success');
+    }}
+
+    async function uploadCompanies() {{
+      const fileInput = document.getElementById('company_file');
+      if (!fileInput.files.length) {{ showMiniToast('Select a CSV or JSON file first.', 'warn'); return; }}
+      const fd = new FormData();
+      fd.append('file', fileInput.files[0]);
+      const resp = await fetch('/api/import-companies', {{ method: 'POST', body: fd }});
+      const data = await resp.json();
+      if (!resp.ok) {{
+        document.getElementById('upload-status').innerText = 'Error: ' + (data.detail || 'Import failed');
+        showMiniToast('Company import failed', 'error');
+        return;
+      }}
+      document.getElementById('upload-status').innerText = `Added ${{data.added}} new companies to SQLite (Total: ${{data.total}}).`;
+      showMiniToast(`Imported ${{data.added}} companies (Total: ${{data.total}}).`, 'success');
+      refreshDaemonStatus();
+      loadCompaniesPreview();
+    }}
+
+    function collectPayload() {{
+      return {{
+        keywords: document.getElementById('keywords').value,
+        location: document.getElementById('location').value,
+        experience_years: parseFloat(document.getElementById('experience').value || '0'),
+        resume_skills: document.getElementById('resume_skills').value,
+        resume_path: document.getElementById('resume-path').innerText === 'None' ? '' : document.getElementById('resume-path').innerText,
+        max_companies: parseInt(document.getElementById('max_companies').value || '5000'),
+        include_naukri: document.getElementById('inc_naukri').checked,
+        include_linkedin: document.getElementById('inc_linkedin').checked,
+        include_career_pages: document.getElementById('inc_careers').checked,
+        include_aggregators: document.getElementById('inc_aggs').checked,
+        send_email: document.getElementById('send_email').checked,
+        email_to: document.getElementById('email_to').value
+      }};
+    }}
+
+    async function saveProfileOnly() {{
+      const resp = await fetch('/api/profile', {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify(collectPayload())
+      }});
+      const data = await resp.json();
+      document.getElementById('status-box').innerText = data.message || 'Profile saved.';
+      showMiniToast('Morning profile saved to config/profile.json.', 'success');
+    }}
+
+    function renderResult(r) {{
+      document.getElementById('download-btn').style.display = 'inline-flex';
+      document.getElementById('status-box').innerText =
+        `Done! Matched ${{r.matched_count}} fresh India jobs + ${{r.unmatched_count ?? 0}} unfiltered stored in Sheet 2. Excel saved: ${{r.excel_path}}` +
+        (r.email_sent ? ` | Email: ${{r.email_message}}` : '');
+      document.getElementById('source-summary').innerText =
+        (r.statuses || []).map(s => `${{s.source}}: ${{s.fetched_count}} (${{s.status}})`).join('  •  ');
+      const tbody = document.getElementById('results-body');
+      if (!r.top_jobs || !r.top_jobs.length) {{
+        tbody.innerHTML = '<tr><td colspan="9">No matching India jobs found for these filters yet.</td></tr>';
+      }} else {{
+        tbody.innerHTML = r.top_jobs.map(j => `
+          <tr>
+            <td><strong>${{j.title}}</strong><br><small style="color:var(--muted);">${{(j.description || '').slice(0, 110)}}...</small></td>
+            <td>${{j.company}}</td>
+            <td>${{j.location}}</td>
+            <td>${{j.experience || '-'}}</td>
+            <td>${{(j.matched_skills || []).join(', ') || '-'}}</td>
+            <td><strong>${{j.relevance_score}}%</strong></td>
+            <td>${{j.source}}</td>
+            <td>${{j.posted_raw || 'Recently'}}</td>
+            <td><a class="apply-link" href="${{j.apply_link}}" target="_blank" rel="noopener">Apply &#8599;</a></td>
+          </tr>
+        `).join('');
+      }}
+    }}
+
+    async function exportFromSqlite() {{
+      document.getElementById('status-box').innerText = 'Filtering SQLite background job index & generating Excel...';
+      const resp = await fetch('/api/export-from-db', {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify(collectPayload())
+      }});
+      const data = await resp.json();
+      if (!resp.ok) {{
+        document.getElementById('status-box').innerText = 'Error: ' + (data.detail || 'Export failed');
+        showMiniToast('SQLite export failed', 'error');
+        return;
+      }}
+      renderResult(data);
+      showMiniToast(`Excel created with ${{data.matched_count}} matched India jobs!`, 'success');
+    }}
+
+    function updateProgressToast(data) {{
+      const toast = document.getElementById('search-progress-toast');
+      toast.style.display = 'block';
+      toast.classList.remove('toast-done', 'toast-error');
+
+      const pct = Math.min(100, Math.max(0, data.percent || 0));
+      const fill = document.getElementById('toast-progress-fill');
+      fill.style.width = `${{pct}}%`;
+      fill.classList.remove('done');
+
+      document.getElementById('toast-pct').innerText = `${{pct}}%`;
+      document.getElementById('toast-phase').innerText = data.phase || 'Running';
+      document.getElementById('toast-detail').innerText = data.status || 'Working...';
+      document.getElementById('toast-elapsed').innerText = `${{(data.elapsed_seconds || 0).toFixed(1)}}s`;
+
+      const counts = data.source_counts || {{}};
+      const chips = Object.entries(counts).map(([k, v]) => `<span class="src-chip">${{k}}: <strong>${{v}}</strong></span>`);
+      if (data.companies_total > 0) {{
+        chips.unshift(`<span class="src-chip">Companies: <strong>${{data.companies_done}}/${{data.companies_total}}</strong></span>`);
+      }}
+      document.getElementById('toast-sources').innerHTML = chips.join('');
+
+      const logsEl = document.getElementById('toast-logs');
+      const logs = data.logs || [];
+      logsEl.innerHTML = logs.map(item => `
+        <div class="log-row">
+          <span class="log-time">[${{item.time}}]</span>
+          <span>${{item.icon || '•'}} ${{item.message}}</span>
+        </div>
+      `).join('');
+      logsEl.scrollTop = logsEl.scrollHeight;
+
+      const spinner = document.getElementById('toast-spinner');
+      const actions = document.getElementById('toast-actions');
+      if (data.running) {{
+        document.getElementById('toast-title').innerText = 'Live Job Hunting in Progress';
+        spinner.style.display = 'block';
+        actions.style.display = 'none';
+      }} else if (data.error) {{
+        toast.classList.add('toast-error');
+        document.getElementById('toast-title').innerText = 'Job Search Failed';
+        spinner.style.display = 'none';
+        actions.style.display = 'none';
+      }} else if (data.last_result) {{
+        toast.classList.add('toast-done');
+        fill.style.width = '100%';
+        fill.classList.add('done');
+        document.getElementById('toast-pct').innerText = '100%';
+        document.getElementById('toast-title').innerText = 'Job Hunt Complete';
+        spinner.style.display = 'none';
+        actions.style.display = 'flex';
+        document.getElementById('toast-summary-text').innerText = `${{data.last_result.matched_count}} fresh India jobs exported`;
+      }}
+    }}
+
+    async function startSearch() {{
+      const btn = document.getElementById('run-btn');
+      btn.disabled = true;
+      document.getElementById('status-box').innerText = 'Live crawl started — watch detailed progress in the top-right toast.';
+      updateProgressToast({{
+        running: true,
+        phase: 'Starting',
+        percent: 2,
+        status: 'Dispatching India crawlers...',
+        elapsed_seconds: 0,
+        source_counts: {{}},
+        logs: [{{ time: new Date().toLocaleTimeString(), icon: '⟳', message: 'Starting live crawl across India job sources...' }}]
+      }});
+
+      const resp = await fetch('/api/search', {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify(collectPayload())
+      }});
+      if (!resp.ok) {{
+        const err = await resp.json();
+        document.getElementById('status-box').innerText = 'Error: ' + (err.detail || 'Search failed');
+        showMiniToast(err.detail || 'Search failed', 'error');
+        btn.disabled = false;
+        return;
+      }}
+      if (_pollTimer) clearTimeout(_pollTimer);
+      pollStatus();
+    }}
+
+    async function pollStatus() {{
+      try {{
+        const resp = await fetch('/api/status');
+        const data = await resp.json();
+        document.getElementById('status-box').innerText = data.status;
+        updateProgressToast(data);
+        if (data.running) {{
+          _pollTimer = setTimeout(pollStatus, 450);
+          return;
+        }}
+        document.getElementById('run-btn').disabled = false;
+        if (data.last_result) {{
+          renderResult(data.last_result);
+          refreshDaemonStatus();
+        }}
+      }} catch (e) {{
+        _pollTimer = setTimeout(pollStatus, 1000);
+      }}
+    }}
+
+    // Re-attach progress toast if user refreshes page mid-crawl
+    (async function checkActiveSearchOnLoad() {{
+      try {{
+        const resp = await fetch('/api/status');
+        const data = await resp.json();
+        if (data.running) {{
+          document.getElementById('run-btn').disabled = true;
+          updateProgressToast(data);
+          pollStatus();
+        }}
+      }} catch (e) {{}}
+    }})();
+
+    function applyNaukriSnapshot(d) {{
+      const authPill = document.getElementById('naukri-auth-pill');
+      if (d.account_accessible) {{
+        authPill.innerText = d.account_name ? `ACCESSIBLE (${{d.account_name}})` : 'ACCESSIBLE';
+        authPill.className = 'badge badge-running';
+      }} else {{
+        authPill.innerText = 'LOGIN REQUIRED';
+        authPill.className = 'badge badge-paused';
+      }}
+      const runPill = document.getElementById('naukri-run-pill');
+      const st = d.search_state || 'idle';
+      runPill.innerHTML = st === 'running' ? '<span class="dot"></span>RUNNING' : st.toUpperCase();
+      runPill.className = 'badge ' + (st === 'running' ? 'badge-running' : (st === 'completed' ? 'badge' : 'badge-stopped'));
+
+      document.getElementById('naukri-activity').innerText = d.activity || '';
+      document.getElementById('n-pages').innerText = d.pages_scanned ?? 0;
+      document.getElementById('n-raw').innerText = d.raw_count ?? 0;
+      document.getElementById('n-matched').innerText = d.matched_count ?? 0;
+      document.getElementById('n-unmatched').innerText = d.unmatched_count ?? 0;
+
+      document.getElementById('naukri-start-btn').disabled = (st === 'running');
+      document.getElementById('naukri-stop-btn').disabled = (st !== 'running');
+      document.getElementById('naukri-dl-btn').style.display = d.last_excel_path ? 'inline-flex' : 'none';
+    }}
+
+    async function refreshNaukriStatus() {{
+      try {{
+        const resp = await fetch('/api/naukri/status');
+        applyNaukriSnapshot(await resp.json());
+      }} catch (e) {{}}
+    }}
+    refreshNaukriStatus();
+    setInterval(refreshNaukriStatus, 2000);
+
+    async function naukriOpenLogin() {{
+      showMiniToast('Opening Naukri login browser window...', 'info');
+      const resp = await fetch('/api/naukri/open-login', {{ method: 'POST' }});
+      const data = await resp.json();
+      if (!resp.ok) {{ showMiniToast(data.detail || 'Could not open Naukri window', 'error'); return; }}
+      applyNaukriSnapshot(data);
+    }}
+
+    async function naukriTestAccess() {{
+      showMiniToast('Testing Naukri account accessibility...', 'info');
+      const resp = await fetch('/api/naukri/test-access', {{ method: 'POST' }});
+      const data = await resp.json();
+      applyNaukriSnapshot(data);
+      showMiniToast(data.account_accessible ? 'Naukri account verified accessible!' : 'Not logged in yet on Naukri.', data.account_accessible ? 'success' : 'warn');
+    }}
+
+    async function naukriStartSearch() {{
+      const resp = await fetch('/api/naukri/start', {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify(collectPayload())
+      }});
+      const data = await resp.json();
+      if (!resp.ok) {{ showMiniToast(data.detail || 'Could not start Naukri search', 'error'); return; }}
+      applyNaukriSnapshot(data);
+      showMiniToast('Naukri background search started! Click Stop anytime to export Excel.', 'success');
+    }}
+
+    async function naukriStopSearch() {{
+      showMiniToast('Stopping Naukri search & creating separate Naukri Excel...', 'warn');
+      const resp = await fetch('/api/naukri/stop', {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify(collectPayload())
+      }});
+      const data = await resp.json();
+      applyNaukriSnapshot(data);
+      showMiniToast(`Naukri Excel saved (${{data.matched_count}} matched, ${{data.unmatched_count}} unfiltered).`, 'success');
+    }}
+  </script>
+</body>
+</html>"""
+
+
+@app.get("/api/daemon/status")
+async def api_daemon_status() -> JSONResponse:
+    return JSONResponse(daemon.status_snapshot())
+
+
+@app.post("/api/daemon/start")
+async def api_daemon_start() -> JSONResponse:
+    daemon.start()
+    return JSONResponse(daemon.status_snapshot())
+
+
+@app.post("/api/daemon/pause")
+async def api_daemon_pause() -> JSONResponse:
+    daemon.pause()
+    return JSONResponse(daemon.status_snapshot())
+
+
+@app.post("/api/daemon/resume")
+async def api_daemon_resume() -> JSONResponse:
+    daemon.resume()
+    return JSONResponse(daemon.status_snapshot())
+
+
+@app.get("/api/companies")
+async def api_list_companies(limit: int = 50, search: str = "") -> JSONResponse:
+    rows = db.list_companies_preview(limit=min(limit, 500), search=search)
+    return JSONResponse({"companies": rows, "stats": db.get_stats()})
+
+
+@app.post("/api/upload-resume")
+async def api_upload_resume(file: UploadFile = File(...)) -> JSONResponse:
+    suffix = Path(file.filename or "resume.pdf").suffix.lower()
+    if suffix not in {".pdf", ".docx", ".txt", ".md"}:
+        raise HTTPException(status_code=400, detail="Unsupported format. Please upload PDF, DOCX, or TXT.")
+    dest = RESUME_DIR / (Path(file.filename or f"resume{suffix}").name)
+    with dest.open("wb") as out:
+        shutil.copyfileobj(file.file, out)
+
+    parsed = parse_resume(dest)
+    profile = load_profile()
+    profile["resume_path"] = str(dest)
+    profile["resume_skills"] = parsed["skills"]
+    if parsed.get("experience_hint") is not None:
+        profile["experience_years"] = parsed["experience_hint"]
+    save_profile(profile)
+
+    return JSONResponse({
+        "resume_path": str(dest),
+        "skills": parsed["skills"],
+        "experience_hint": parsed["experience_hint"],
+    })
+
+
+@app.post("/api/import-companies")
+async def api_import_companies(file: UploadFile = File(...)) -> JSONResponse:
+    suffix = Path(file.filename or "companies.csv").suffix.lower()
+    if suffix not in {".csv", ".json"}:
+        raise HTTPException(status_code=400, detail="Upload a .csv or .json file with 'name' and 'career_url'.")
+    tmp_path = BASE_DIR / "data" / "cache" / f"upload_{Path(file.filename or 'list.csv').name}"
+    tmp_path.parent.mkdir(parents=True, exist_ok=True)
+    with tmp_path.open("wb") as out:
+        shutil.copyfileobj(file.file, out)
+
+    rows = parse_uploaded_company_file(tmp_path)
+    entries = [
+        CompanyEntry(
+            name=(r.get("name") or r.get("company") or "").strip(),
+            career_url=(r.get("career_url") or r.get("url") or "").strip(),
+            ats_type=(r.get("ats_type") or "auto").strip().lower(),
+            ats_token=(r.get("ats_token") or "").strip(),
+            hq_india_city=(r.get("hq_india_city") or r.get("city") or "").strip(),
+            industry=(r.get("industry") or "").strip(),
+        )
+        for r in rows
+        if (r.get("name") or r.get("company")) and (r.get("career_url") or r.get("url"))
+    ]
+    added_db = db.upsert_companies(entries, source_discovered="manual_upload")
+    _, total_csv = merge_companies_into_registry(rows)
+    total_db = db.get_stats()["total_companies"]
+    return JSONResponse({"added": added_db, "total": max(total_db, total_csv)})
+
+
+def _request_to_profile(req: SearchRequest) -> dict:
+    keywords = [k.strip() for k in req.keywords.split(",") if k.strip()]
+    skills = [s.strip() for s in req.resume_skills.split(",") if s.strip()]
+    return {
+        "keywords": keywords,
+        "location": req.location.strip() or "India",
+        "experience_years": req.experience_years,
+        "resume_path": req.resume_path.strip(),
+        "resume_skills": skills,
+        "max_companies": min(max(req.max_companies, 1), 5000),
+        "min_score": req.min_score,
+        "include_naukri": req.include_naukri,
+        "include_linkedin": req.include_linkedin,
+        "include_career_pages": req.include_career_pages,
+        "include_aggregators": req.include_aggregators,
+        "email_enabled": req.send_email,
+        "email_to": req.email_to.strip(),
+    }
+
+
+def _profile_to_criteria(profile: dict) -> SearchCriteria:
+    return SearchCriteria(
+        keywords=profile["keywords"],
+        location=profile["location"],
+        experience_years=profile["experience_years"],
+        resume_skills=profile["resume_skills"],
+        resume_path=profile["resume_path"] or None,
+        max_companies=profile["max_companies"],
+        min_score=profile["min_score"],
+        include_naukri=profile["include_naukri"],
+        include_linkedin=profile["include_linkedin"],
+        include_career_pages=profile["include_career_pages"],
+        include_aggregators=profile["include_aggregators"],
+    )
+
+
+@app.post("/api/profile")
+async def api_save_profile(req: SearchRequest) -> JSONResponse:
+    profile = _request_to_profile(req)
+    save_profile(profile)
+    return JSONResponse({"message": "Morning profile & preferences saved to config/profile.json."})
+
+
+@app.post("/api/export-from-db")
+async def api_export_from_db(req: SearchRequest) -> JSONResponse:
+    profile = _request_to_profile(req)
+    save_profile(profile)
+    criteria = _profile_to_criteria(profile)
+    res = export_from_sqlite(
+        criteria=criteria,
+        db=db,
+        send_email=req.send_email,
+        email_to=req.email_to or None,
+    )
+    _RUN_STATE["last_result"] = res
+    return JSONResponse(res)
+
+
+def _append_log(message: str, icon: str = "⟳") -> None:
+    now_str = datetime.now(IST).strftime("%H:%M:%S")
+    logs = _RUN_STATE["logs"]
+    # Collapse consecutive career-page batch updates cleanly so log stays readable
+    if logs and "Crawled " in message and "Crawled " in logs[-1]["message"]:
+        logs[-1] = {"time": now_str, "icon": icon, "message": message}
+    else:
+        logs.append({"time": now_str, "icon": icon, "message": message})
+        if len(logs) > 25:
+            del logs[:-25]
+
+
+async def _background_search(req: SearchRequest) -> None:
+    _RUN_STATE.update(
+        {
+            "running": True,
+            "status": "Initializing India job search...",
+            "phase": "Initializing",
+            "percent": 2,
+            "started_at": time.monotonic(),
+            "elapsed_seconds": 0.0,
+            "companies_done": 0,
+            "companies_total": 0,
+            "jobs_found": 0,
+            "source_counts": {},
+            "logs": [],
+            "error": "",
+        }
+    )
+    _append_log("Starting live India job search...", "⟳")
+    try:
+        profile = _request_to_profile(req)
+        save_profile(profile)
+        criteria = _profile_to_criteria(profile)
+
+        def _on_event(evt: dict) -> None:
+            msg = evt.get("message", "")
+            phase = evt.get("phase", _RUN_STATE["phase"])
+            _RUN_STATE["status"] = msg
+            _RUN_STATE["phase"] = phase
+            _RUN_STATE["elapsed_seconds"] = round(time.monotonic() - _RUN_STATE["started_at"], 1)
+            if "percent" in evt:
+                _RUN_STATE["percent"] = evt["percent"]
+            if "source_counts" in evt:
+                _RUN_STATE["source_counts"] = evt["source_counts"]
+            if "companies_done" in evt:
+                _RUN_STATE["companies_done"] = evt["companies_done"]
+            if "companies_total" in evt:
+                _RUN_STATE["companies_total"] = evt["companies_total"]
+            if "jobs_found" in evt:
+                _RUN_STATE["jobs_found"] = evt["jobs_found"]
+            icon = "✓" if ("postings" in msg or "Done" in msg or "Discovered" in msg) else "⟳"
+            _append_log(msg, icon=icon)
+
+        res = await run_job_search(
+            criteria=criteria,
+            send_email=req.send_email,
+            email_to=req.email_to or None,
+            event_cb=_on_event,
+            db=db,
+        )
+        _RUN_STATE["last_result"] = res
+        _RUN_STATE["percent"] = 100
+        _RUN_STATE["phase"] = "Completed"
+        _RUN_STATE["elapsed_seconds"] = round(time.monotonic() - _RUN_STATE["started_at"], 1)
+        _RUN_STATE["status"] = f"Completed: {res['matched_count']} fresh India jobs exported."
+        _append_log(f"Exported {res['matched_count']} matched India jobs to Excel.", "✓")
+    except Exception as exc:
+        _RUN_STATE["error"] = str(exc)
+        _RUN_STATE["phase"] = "Error"
+        _RUN_STATE["status"] = f"Search failed: {exc}"
+        _append_log(f"Error: {exc}", "✕")
+    finally:
+        _RUN_STATE["running"] = False
+
+
+@app.post("/api/search")
+async def api_search(req: SearchRequest) -> JSONResponse:
+    if _RUN_STATE["running"]:
+        raise HTTPException(status_code=409, detail="A job search is already running.")
+    asyncio.create_task(_background_search(req))
+    return JSONResponse({"started": True})
+
+
+@app.get("/api/status")
+async def api_status() -> JSONResponse:
+    if _RUN_STATE["running"] and _RUN_STATE["started_at"]:
+        _RUN_STATE["elapsed_seconds"] = round(time.monotonic() - _RUN_STATE["started_at"], 1)
+    return JSONResponse(_RUN_STATE)
+
+
+@app.get("/api/download-latest")
+async def api_download_latest() -> FileResponse:
+    latest = DEFAULT_OUTPUT_DIR / "latest_india_jobs.xlsx"
+    if not latest.exists():
+        raise HTTPException(status_code=404, detail="No Excel report generated yet.")
+    return FileResponse(
+        path=str(latest),
+        filename="latest_india_jobs.xlsx",
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+
+@app.get("/api/naukri/status")
+async def api_naukri_status() -> JSONResponse:
+    return JSONResponse(naukri_worker.status_snapshot())
+
+
+@app.post("/api/naukri/open-login")
+async def api_naukri_open_login() -> JSONResponse:
+    try:
+        return JSONResponse(await naukri_worker.open_login_window())
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/api/naukri/test-access")
+async def api_naukri_test_access() -> JSONResponse:
+    return JSONResponse(await naukri_worker.test_account_access())
+
+
+@app.post("/api/naukri/start")
+async def api_naukri_start(req: SearchRequest) -> JSONResponse:
+    if not naukri_worker.account_accessible:
+        raise HTTPException(
+            status_code=400,
+            detail="Please click '1. Open Naukri Login' and '2. Test Account Access' first.",
+        )
+    profile = _request_to_profile(req)
+    save_profile(profile)
+    criteria = _profile_to_criteria(profile)
+    return JSONResponse(naukri_worker.start_background_search(criteria))
+
+
+@app.post("/api/naukri/stop")
+async def api_naukri_stop(req: SearchRequest) -> JSONResponse:
+    profile = _request_to_profile(req)
+    save_profile(profile)
+    criteria = _profile_to_criteria(profile)
+    return JSONResponse(await naukri_worker.stop_and_export(criteria))
+
+
+@app.get("/api/naukri/download-latest")
+async def api_naukri_download_latest() -> FileResponse:
+    latest = DEFAULT_OUTPUT_DIR / "latest_naukri_jobs.xlsx"
+    if not latest.exists():
+        raise HTTPException(status_code=404, detail="No Naukri Excel report generated yet.")
+    return FileResponse(
+        path=str(latest),
+        filename="latest_naukri_jobs.xlsx",
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
