@@ -142,13 +142,14 @@ def export_jobs_to_excel(
     unmatched_jobs: list[tuple[JobListing, str]] | None = None,
     file_prefix: str = "india_jobs",
     latest_filename: str = "latest_india_jobs.xlsx",
+    fixed_filename: str | None = None,
 ) -> Path:
     """Create one formatted Excel workbook with Matched Jobs, Unmatched/Unfiltered Jobs, and Summary sheets."""
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
     now_ist = datetime.now(IST)
-    filename = f"{file_prefix}_{now_ist.strftime('%Y-%m-%d_%H%M%S')}.xlsx"
+    filename = fixed_filename or f"{file_prefix}_{now_ist.strftime('%Y-%m-%d_%H%M%S')}.xlsx"
     target_file = out_path / filename
 
     wb = Workbook()

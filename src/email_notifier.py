@@ -22,7 +22,8 @@ def send_excel_report(
     host = (smtp_host or os.getenv("SMTP_HOST", "smtp.gmail.com")).strip()
     port = int(smtp_port or os.getenv("SMTP_PORT", "587") or 587)
     user = (smtp_user or os.getenv("SMTP_USER", "")).strip()
-    password = (smtp_password or os.getenv("SMTP_PASSWORD", "")).strip()
+    raw_password = (smtp_password or os.getenv("SMTP_PASSWORD", "")).strip()
+    password = raw_password.replace(" ", "") if "gmail" in host.lower() else raw_password
     recipient = (email_to or os.getenv("EMAIL_TO", "") or user).strip()
 
     if not user or not password or not recipient:

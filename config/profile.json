@@ -4,7 +4,7 @@
     "Backend Engineer",
     "FastAPI"
   ],
-  "location": "Gurgram, India",
+  "location": "Gurugram, India",
   "experience_years": 4.0,
   "resume_path": "C:\\Users\\Shyam Narayan\\Documents\\crawler\\data\\resumes\\Resume.pdf",
   "resume_skills": [
@@ -40,6 +40,6 @@
   "include_linkedin": true,
   "include_career_pages": true,
   "include_aggregators": true,
-  "email_enabled": false,
-  "email_to": ""
+  "email_enabled": true,
+  "email_to": "dr636929@gmail.com"
 }

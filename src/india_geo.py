@@ -164,8 +164,9 @@ FOREIGN_MARKERS = {
 _INDIA_CITY_ALIASES: dict[str, set[str]] = {
     "bangalore": {"bangalore", "bengaluru", "blr"},
     "bengaluru": {"bangalore", "bengaluru", "blr"},
-    "gurgaon": {"gurgaon", "gurugram", "ncr", "delhi ncr"},
-    "gurugram": {"gurgaon", "gurugram", "ncr", "delhi ncr"},
+    "gurgaon": {"gurgaon", "gurugram", "gurgram", "ncr", "delhi ncr"},
+    "gurugram": {"gurgaon", "gurugram", "gurgram", "ncr", "delhi ncr"},
+    "gurgram": {"gurgaon", "gurugram", "gurgram", "ncr", "delhi ncr"},
     "delhi": {"delhi", "new delhi", "delhi ncr", "ncr", "noida", "gurgaon", "gurugram"},
     "new delhi": {"delhi", "new delhi", "delhi ncr", "ncr", "noida", "gurgaon", "gurugram"},
     "delhi ncr": {"delhi", "new delhi", "delhi ncr", "ncr", "noida", "gurgaon", "gurugram", "faridabad", "ghaziabad"},

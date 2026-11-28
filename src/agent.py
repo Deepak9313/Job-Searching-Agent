@@ -7,7 +7,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Callable, Optional
 
-from src.company_discovery import discover_companies_from_jobs
+from src.company_discovery import discover_companies_from_jobs, run_discovery_batch
 from src.company_registry import DEFAULT_COMPANIES_CSV
 from src.crawlers.aggregators import crawl_aggregators
 from src.crawlers.ats_crawlers import crawl_company_career_pages
@@ -172,11 +172,20 @@ async def run_job_search(
     progress_cb: Optional[Callable[[str], None]] = None,
     event_cb: Optional[Callable[[dict], None]] = None,
     db: JobDatabase | None = None,
+    run_company_discovery: bool = False,
 ) -> dict:
     """Execute multi-source India job crawl, persist companies/jobs in SQLite, and export Excel."""
     load_env_file()
     database = db or JobDatabase(DEFAULT_DB_PATH)
     database.seed_from_csv(companies_csv or DEFAULT_COMPANIES_CSV)
+
+    if run_company_discovery:
+        try:
+            added, disc_msg = await run_discovery_batch(database, batch_size=35)
+            if progress_cb:
+                progress_cb(disc_msg)
+        except Exception:
+            pass
 
     def notify(
         msg: str,

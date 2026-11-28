@@ -18,15 +18,28 @@ on:
         description: 'Years of experience (leave blank to use config/profile.json)'
         required: false
         default: ''
+      skills:
+        description: 'Comma-separated skills override (leave blank to use config/profile.json)'
+        required: false
+        default: ''
+      discover_companies:
+        description: 'Discover new Indian company career pages before crawling'
+        required: false
+        type: boolean
+        default: true
       send_email:
         description: 'Send generated Excel via SMTP email'
         required: false
         type: boolean
         default: true
 
+permissions:
+  contents: read
+
 jobs:
   job-hunt:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -36,6 +49,18 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: 'pip'
+
+      - name: Restore SQLite company & job database cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            data/jobs_hunter.db
+            data/jobs_hunter.db-wal
+            data/jobs_hunter.db-shm
+          key: jobs-db-${{ github.run_id }}
+          restore-keys: |
+            jobs-db-
 
       - name: Install dependencies
         run: |
@@ -47,6 +72,7 @@ jobs:
           JOB_KEYWORDS: ${{ github.event.inputs.keywords }}
           JOB_LOCATION: ${{ github.event.inputs.location }}
           JOB_EXPERIENCE: ${{ github.event.inputs.experience }}
+          JOB_SKILLS: ${{ github.event.inputs.skills }}
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
           SMTP_PORT: ${{ secrets.SMTP_PORT }}
           SMTP_USER: ${{ secrets.SMTP_USER }}
@@ -59,9 +85,14 @@ jobs:
           if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event.inputs.send_email }}" = "true" ]; then
             EMAIL_FLAG="--email"
           fi
-          python scripts/run_headless.py $EMAIL_FLAG
+          DISCOVER_FLAG=""
+          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event.inputs.discover_companies }}" = "true" ]; then
+            DISCOVER_FLAG="--discover"
+          fi
+          python scripts/run_headless.py $DISCOVER_FLAG $EMAIL_FLAG
 
       - name: Upload Excel Job Report Artifact
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: india-jobs-excel-${{ github.run_number }}

@@ -64,6 +64,11 @@ def main() -> int:
     parser.add_argument("--max-companies", type=int, default=None, help="Max company career pages to crawl (up to 5000).")
     parser.add_argument("--email", action="store_true", help="Send generated Excel file via SMTP email.")
     parser.add_argument("--email-to", type=str, default="", help="Override recipient email address.")
+    parser.add_argument(
+        "--discover",
+        action="store_true",
+        help="Run a background company/career URL discovery batch into SQLite before crawling.",
+    )
     args = parser.parse_args()
 
     profile = load_profile()
@@ -73,6 +78,7 @@ def main() -> int:
     kw_env = os.getenv("JOB_KEYWORDS", "").strip()
     loc_env = os.getenv("JOB_LOCATION", "").strip()
     exp_env = os.getenv("JOB_EXPERIENCE", "").strip()
+    skills_env = os.getenv("JOB_SKILLS", "").strip()
 
     keywords_raw = args.keywords or kw_env
     keywords = (
@@ -87,7 +93,11 @@ def main() -> int:
         else (float(exp_env) if exp_env else float(profile.get("experience_years", 2.0)))
     )
     resume_path = args.resume or profile.get("resume_path", "")
-    resume_skills = list(profile.get("resume_skills", []))
+    resume_skills = (
+        [s.strip() for s in skills_env.split(",") if s.strip()]
+        if skills_env
+        else list(profile.get("resume_skills", []))
+    )
     if resume_path and Path(resume_path).exists():
         resume_skills = parse_resume(resume_path, extra_skills=keywords)["skills"]
 
@@ -115,6 +125,7 @@ def main() -> int:
             send_email=send_email,
             email_to=email_to or None,
             progress_cb=lambda msg: print(f"[Agent] {msg}"),
+            run_company_discovery=args.discover or os.getenv("RUN_DISCOVERY", "").lower() == "true",
         )
     )
 

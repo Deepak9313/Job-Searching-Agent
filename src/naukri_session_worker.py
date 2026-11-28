@@ -152,6 +152,7 @@ class NaukriSessionWorker:
         self.unmatched_count: int = 0
         self.last_excel_path: str = ""
         self.last_error: str = ""
+        self._session_filename: Optional[str] = None
 
     async def _ensure_context(self, headless: bool = False):
         """Reuse or launch a persistent Chromium/Chrome/Edge browser context."""
@@ -263,6 +264,7 @@ class NaukriSessionWorker:
         self.cycles_completed = 0
         self.raw_collected = {}
         self.last_error = ""
+        self._session_filename = f"naukri_jobs_{datetime.now(timezone.utc).strftime('%Y-%m-%d_%H%M%S')}.xlsx"
         self.activity = "Starting continuous Naukri background search..."
         self._task = asyncio.create_task(self._search_loop(criteria))
         return self.status_snapshot()
@@ -309,6 +311,7 @@ class NaukriSessionWorker:
             unmatched_jobs=unmatched,
             file_prefix="naukri_jobs",
             latest_filename="latest_naukri_jobs.xlsx",
+            fixed_filename=self._session_filename,
         )
         self.last_excel_path = str(out_path)
         return self.last_excel_path
