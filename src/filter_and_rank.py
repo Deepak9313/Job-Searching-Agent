@@ -66,7 +66,7 @@ def partition_and_rank_jobs(
         if not is_job_within_max_age(job.posted_at, max_age_days=MAX_JOB_AGE_DAYS):
             continue
         dedup_key = f"{_normalize_text(job.company)}::{_normalize_text(job.title)}"
-        is_india_board = job.source.lower().startswith(("naukri", "linkedin", "adzuna india"))
+        is_india_board = job.source.lower().startswith(("naukri", "linkedin", "adzuna india", "hirist"))
 
         if not is_india_job(job.location, job.description, source_is_india_board=is_india_board):
             job.relevance_score = 0.0

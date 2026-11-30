@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import time
+from typing import Literal
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
@@ -31,6 +32,7 @@ from src.company_registry import (
 )
 from src.database import DEFAULT_DB_PATH, JobDatabase
 from src.excel_exporter import export_hr_contacts_to_excel
+from src.hirist_session_worker import HiristSessionWorker
 from src.hr_database import DEFAULT_HR_DB_PATH, HRDatabase
 from src.models import CompanyEntry, SearchCriteria
 from src.naukri_session_worker import NaukriSessionWorker
@@ -48,6 +50,7 @@ daemon = BackgroundCrawlerDaemon(
     max_concurrency=int(os.getenv("DAEMON_MAX_CONCURRENCY", "25") or 25),
 )
 naukri_worker = NaukriSessionWorker(db=db, hr_db=hr_db, output_dir=DEFAULT_OUTPUT_DIR)
+hirist_worker = HiristSessionWorker(db=db, hr_db=hr_db, output_dir=DEFAULT_OUTPUT_DIR)
 
 RESUME_DIR = BASE_DIR / "data" / "resumes"
 RESUME_DIR.mkdir(parents=True, exist_ok=True)
@@ -103,6 +106,7 @@ async def lifespan(_app: FastAPI):
     finally:
         await daemon.stop()
         await naukri_worker.shutdown()
+        await hirist_worker.shutdown()
 
 
 app = FastAPI(title="India Job Hunting Agent", version="2.2.0", lifespan=lifespan)
@@ -801,6 +805,8 @@ async def dashboard() -> str:
           <div class="metric-chip">Auto-Discovered<strong id="m-disc-comp">{stats['discovered_companies']}</strong></div>
           <div class="metric-chip">Crawled<strong id="m-crawled-comp">{stats['crawled_companies']}</strong></div>
           <div class="metric-chip">Jobs Indexed<strong id="m-total-jobs">{stats['total_jobs_indexed']}</strong></div>
+          <div class="metric-chip">Matched<strong id="m-matched-jobs">{stats['matched_jobs_count']}</strong></div>
+          <div class="metric-chip">Unmatched<strong id="m-unmatched-jobs">{stats['unmatched_jobs_count']}</strong></div>
         </div>
       </div>
       <div style="display:flex; gap:10px; flex-wrap:wrap;">
@@ -819,37 +825,80 @@ async def dashboard() -> str:
         </div>
         <div id="naukri-activity" style="margin-top:6px; font-size:0.88rem; color:#c7d2fe;">Step 1: Enter Mobile Number &amp; Send OTP (headless) or Import Cookies, Step 2: Verify OTP &amp; Start Search.</div>
         <div class="metric-strip">
-          <div class="metric-chip">Pages<strong id="n-pages">0</strong></div>
-          <div class="metric-chip">Collected<strong id="n-raw">0</strong></div>
-          <div class="metric-chip">Matched<strong id="n-matched">0</strong></div>
-          <div class="metric-chip">Unfiltered<strong id="n-unmatched">0</strong></div>
-          <div class="metric-chip">HR Saved<strong id="n-hr">0</strong></div>
+          <div class="metric-chip">Pages<strong id="naukri-pages">0</strong></div>
+          <div class="metric-chip">Collected<strong id="naukri-raw">0</strong></div>
+          <div class="metric-chip">Matched<strong id="naukri-matched">0</strong></div>
+          <div class="metric-chip">Unfiltered<strong id="naukri-unmatched">0</strong></div>
+          <div class="metric-chip">HR Saved<strong id="naukri-hr">0</strong></div>
         </div>
         <div class="naukri-auth-box">
           <div class="naukri-cred-grid">
             <input type="tel" id="naukri-mobile" placeholder="10-digit Naukri Mobile Number (e.g. 9876543210)" inputmode="numeric" autocomplete="tel" />
-            <button class="btn btn-primary" id="naukri-hl-btn" onclick="naukriSendOtp()">Send OTP (Headless)</button>
+            <button class="btn btn-primary" id="naukri-hl-btn" onclick="portalSendOtp('naukri')">Send OTP (Headless)</button>
           </div>
           <div id="naukri-otp-row" style="display:none; margin-top:8px; gap:8px; align-items:center; flex-wrap:wrap;">
             <input type="text" id="naukri-otp" placeholder="Enter Naukri OTP" inputmode="numeric" style="flex:1; min-width:160px;" />
-            <button class="btn btn-success" id="naukri-otp-btn" onclick="naukriSubmitOtp()">Verify OTP</button>
+            <button class="btn btn-success" id="naukri-otp-btn" onclick="portalSubmitOtp('naukri')">Verify OTP</button>
           </div>
           <details style="margin-top:9px;">
             <summary style="cursor:pointer; font-size:0.82rem; color:#93c5fd;">Or Import Naukri Browser Cookies (recommended if server IP hits CAPTCHA)</summary>
             <textarea id="naukri-cookies" placeholder='Paste JSON cookies array or "Cookie: nauk_at=...; ..." header from your logged-in Naukri browser' style="margin-top:8px; min-height:64px;"></textarea>
             <div style="margin-top:8px;">
-              <button class="btn btn-secondary" onclick="naukriImportCookies()">Import &amp; Verify Cookies</button>
+              <button class="btn btn-secondary" onclick="portalImportCookies('naukri')">Import &amp; Verify Cookies</button>
             </div>
           </details>
         </div>
       </div>
       <div class="naukri-actions" style="display:flex; gap:8px; flex-wrap:wrap;">
-        <button class="btn btn-secondary" id="naukri-desktop-btn" onclick="naukriOpenLogin()">Open Desktop Browser Login</button>
-        <button class="btn btn-secondary" onclick="naukriTestAccess()">Test Account Access</button>
-        <button class="btn btn-primary" id="naukri-start-btn" onclick="naukriStartSearch()">Start Naukri Search</button>
-        <button class="btn btn-warn" id="naukri-stop-btn" onclick="naukriStopSearch()" disabled>Stop &amp; Export Naukri Excel</button>
+        <button class="btn btn-secondary" id="naukri-desktop-btn" onclick="portalOpenLogin('naukri')">Open Desktop Browser Login</button>
+        <button class="btn btn-secondary" onclick="portalTestAccess('naukri')">Test Account Access</button>
+        <button class="btn btn-primary" id="naukri-start-btn" onclick="portalStartSearch('naukri')">Start Naukri Search</button>
+        <button class="btn btn-warn" id="naukri-stop-btn" onclick="portalStopSearch('naukri')" disabled>Stop &amp; Export Naukri Excel</button>
         <a class="btn btn-success" id="naukri-dl-btn" href="/api/naukri/download-latest" style="display:none;">Download Naukri Excel</a>
         <a class="btn btn-secondary" href="/api/hr-contacts/download">Download HR List (.xlsx)</a>
+      </div>
+    </div>
+
+    <div class="daemon-bar" style="background: linear-gradient(135deg, rgba(15, 118, 110, 0.36), rgba(17, 25, 43, 0.92)); border-color: rgba(45, 212, 191, 0.3);">
+      <div style="flex: 1; min-width: 260px;">
+        <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+          <strong style="font-size:1.02rem;">Hirist.tech Authenticated Background Search (Separate Excel + DB)</strong>
+          <span class="badge" id="hirist-mode-pill">HEADLESS</span>
+          <span class="badge badge-paused" id="hirist-auth-pill">LOGIN REQUIRED</span>
+          <span class="badge badge-stopped" id="hirist-run-pill">IDLE</span>
+        </div>
+        <div id="hirist-activity" style="margin-top:6px; font-size:0.88rem; color:#99f6e4;">Step 1: Enter Mobile Number &amp; Send OTP (headless) or Import Cookies, Step 2: Verify OTP &amp; Start Search.</div>
+        <div class="metric-strip">
+          <div class="metric-chip">Pages<strong id="hirist-pages">0</strong></div>
+          <div class="metric-chip">Collected<strong id="hirist-raw">0</strong></div>
+          <div class="metric-chip">Matched<strong id="hirist-matched">0</strong></div>
+          <div class="metric-chip">Unmatched<strong id="hirist-unmatched">0</strong></div>
+          <div class="metric-chip">HR Saved<strong id="hirist-hr">0</strong></div>
+        </div>
+        <div class="naukri-auth-box" style="border-color: rgba(45, 212, 191, 0.25);">
+          <div class="naukri-cred-grid">
+            <input type="tel" id="hirist-mobile" placeholder="10-digit Hirist Mobile Number (e.g. 9876543210)" inputmode="numeric" autocomplete="tel" />
+            <button class="btn btn-primary" id="hirist-hl-btn" onclick="portalSendOtp('hirist')">Send OTP (Headless)</button>
+          </div>
+          <div id="hirist-otp-row" style="display:none; margin-top:8px; gap:8px; align-items:center; flex-wrap:wrap;">
+            <input type="text" id="hirist-otp" placeholder="Enter Hirist OTP" inputmode="numeric" style="flex:1; min-width:160px;" />
+            <button class="btn btn-success" id="hirist-otp-btn" onclick="portalSubmitOtp('hirist')">Verify OTP</button>
+          </div>
+          <details style="margin-top:9px;">
+            <summary style="cursor:pointer; font-size:0.82rem; color:#5eead4;">Or Import Hirist Browser Cookies (recommended if server IP hits CAPTCHA)</summary>
+            <textarea id="hirist-cookies" placeholder='Paste JSON cookies array or "Cookie: ..." header from your logged-in Hirist.tech browser' style="margin-top:8px; min-height:64px;"></textarea>
+            <div style="margin-top:8px;">
+              <button class="btn btn-secondary" onclick="portalImportCookies('hirist')">Import &amp; Verify Cookies</button>
+            </div>
+          </details>
+        </div>
+      </div>
+      <div class="naukri-actions" style="display:flex; gap:8px; flex-wrap:wrap;">
+        <button class="btn btn-secondary" id="hirist-desktop-btn" onclick="portalOpenLogin('hirist')">Open Desktop Browser Login</button>
+        <button class="btn btn-secondary" onclick="portalTestAccess('hirist')">Test Account Access</button>
+        <button class="btn btn-primary" id="hirist-start-btn" onclick="portalStartSearch('hirist')">Start Hirist Search</button>
+        <button class="btn btn-warn" id="hirist-stop-btn" onclick="portalStopSearch('hirist')" disabled>Stop &amp; Export Hirist Excel</button>
+        <a class="btn btn-success" id="hirist-dl-btn" href="/api/hirist/download-latest" style="display:none;">Download Hirist Excel</a>
       </div>
     </div>
 
@@ -927,8 +976,20 @@ async def dashboard() -> str:
       <div class="tabs-bar">
         <div class="tabs">
           <button class="tab-btn active" id="tab-jobs-btn" onclick="switchTab('jobs')">Fresh India Job Results</button>
-          <button class="tab-btn" id="tab-hr-btn" onclick="switchTab('hr')">HR Contacts (Naukri DB)</button>
+          <button class="tab-btn" id="tab-unmatched-btn" onclick="switchTab('unmatched')">Unmatched Jobs (Stored)</button>
+          <button class="tab-btn" id="tab-hr-btn" onclick="switchTab('hr')">HR Contacts (Naukri &amp; Hirist DB)</button>
           <button class="tab-btn" id="tab-comp-btn" onclick="switchTab('companies')">SQLite Company Directory</button>
+        </div>
+        <div id="unmatched-search-wrap" style="display:none; gap:8px; flex-wrap:wrap; align-items:center;">
+          <input type="text" id="unmatched-search" placeholder="Search title, company, reason..." style="width:220px;" oninput="loadUnmatchedJobs()" />
+          <select id="unmatched-source-filter" style="width:180px;" onchange="loadUnmatchedJobs()">
+            <option value="">All Sources</option>
+            <option value="hirist">Hirist.tech</option>
+            <option value="naukri">Naukri.com</option>
+            <option value="career">Career Pages</option>
+            <option value="linkedin">LinkedIn</option>
+          </select>
+          <button class="btn btn-secondary" onclick="loadUnmatchedJobs()">Refresh</button>
         </div>
         <div id="comp-search-wrap" style="display:none; gap:8px; flex-wrap:wrap;">
           <input type="text" id="comp-search" placeholder="Search company, city, ATS..." style="width:240px;" oninput="loadCompaniesPreview()" />
@@ -964,6 +1025,30 @@ async def dashboard() -> str:
             </thead>
             <tbody id="results-body">
               <tr><td colspan="10" style="color: var(--muted);">Click "Instant Excel from SQLite DB" or "Live Crawl + DB &amp; Create Excel" to preview matched jobs.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="panel-unmatched" style="display:none;">
+        <div style="color: var(--muted); font-size: 0.85rem; margin-bottom: 8px;">All scanned jobs that did not fit your criteria are stored in SQLite and Excel Sheet 2 categorized as <strong>unmatched</strong> with their filter reason.</div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>Title / Designation</th>
+                <th>Company</th>
+                <th>Location</th>
+                <th>Exp</th>
+                <th>Filter Reason</th>
+                <th>Score</th>
+                <th>Source</th>
+                <th>Posted</th>
+                <th>Apply</th>
+              </tr>
+            </thead>
+            <tbody id="unmatched-body">
+              <tr><td colspan="9" style="color: var(--muted);">Loading stored unmatched jobs from <code>data/jobs_hunter.db</code>...</td></tr>
             </tbody>
           </table>
         </div>
@@ -1064,16 +1149,21 @@ async def dashboard() -> str:
 
     function switchTab(tab) {{
       const isJobs = tab === 'jobs';
+      const isUnmatched = tab === 'unmatched';
       const isHr = tab === 'hr';
       const isComp = tab === 'companies';
       document.getElementById('panel-jobs').style.display = isJobs ? 'block' : 'none';
+      document.getElementById('panel-unmatched').style.display = isUnmatched ? 'block' : 'none';
       document.getElementById('panel-hr').style.display = isHr ? 'block' : 'none';
       document.getElementById('panel-companies').style.display = isComp ? 'block' : 'none';
+      document.getElementById('unmatched-search-wrap').style.display = isUnmatched ? 'flex' : 'none';
       document.getElementById('comp-search-wrap').style.display = isComp ? 'flex' : 'none';
       document.getElementById('hr-search-wrap').style.display = isHr ? 'flex' : 'none';
       document.getElementById('tab-jobs-btn').classList.toggle('active', isJobs);
+      document.getElementById('tab-unmatched-btn').classList.toggle('active', isUnmatched);
       document.getElementById('tab-hr-btn').classList.toggle('active', isHr);
       document.getElementById('tab-comp-btn').classList.toggle('active', isComp);
+      if (isUnmatched) loadUnmatchedJobs();
       if (isComp) loadCompaniesPreview();
       if (isHr) loadHrContacts();
     }}
@@ -1120,6 +1210,10 @@ async def dashboard() -> str:
         document.getElementById('m-disc-comp').innerText = d.discovered_companies ?? 0;
         document.getElementById('m-crawled-comp').innerText = d.crawled_companies ?? 0;
         document.getElementById('m-total-jobs').innerText = d.total_jobs_indexed ?? 0;
+        const mMatched = document.getElementById('m-matched-jobs');
+        if (mMatched) mMatched.innerText = d.matched_jobs_count ?? 0;
+        const mUnmatched = document.getElementById('m-unmatched-jobs');
+        if (mUnmatched) mUnmatched.innerText = d.unmatched_jobs_count ?? 0;
         document.getElementById('company-badge').innerText = `${{d.total_companies ?? 0}} Companies in SQLite`;
         document.getElementById('pause-btn').disabled = (st !== 'running');
         document.getElementById('resume-btn').disabled = (st === 'running');
@@ -1273,10 +1367,40 @@ async def dashboard() -> str:
       showMiniToast('Morning profile saved to config/profile.json.', 'success');
     }}
 
+    function renderUnmatchedRows(items) {{
+      const tbody = document.getElementById('unmatched-body');
+      if (!tbody) return;
+      if (!items || !items.length) {{
+        tbody.innerHTML = '<tr><td colspan="9" style="color:var(--muted);">No unmatched jobs stored for this filter yet.</td></tr>';
+        return;
+      }}
+      tbody.innerHTML = items.map(j => `
+        <tr>
+          <td><strong>${{j.title}}</strong><br><small style="color:var(--muted);">${{(j.description || '').slice(0, 100)}}...</small></td>
+          <td>${{j.company}}</td>
+          <td>${{j.location || 'India'}}</td>
+          <td>${{j.experience || j.experience_text || '-'}}</td>
+          <td><span class="pill" style="background:rgba(245,158,11,0.16); color:#fde68a;">${{j.filter_reason || 'Unmatched'}}</span></td>
+          <td><strong>${{j.relevance_score ?? 0}}%</strong></td>
+          <td>${{j.source}}</td>
+          <td>${{j.posted_raw || 'Recently'}}</td>
+          <td><a class="apply-link" href="${{j.apply_link}}" target="_blank" rel="noopener">Apply &#8599;</a></td>
+        </tr>
+      `).join('');
+    }}
+
+    async function loadUnmatchedJobs() {{
+      const q = encodeURIComponent((document.getElementById('unmatched-search') || {{value:''}}).value || '');
+      const src = encodeURIComponent((document.getElementById('unmatched-source-filter') || {{value:''}}).value || '');
+      const resp = await fetch(`/api/jobs?match_status=unmatched&limit=300&search=${{q}}&source=${{src}}`);
+      const data = await resp.json();
+      renderUnmatchedRows(data.jobs || []);
+    }}
+
     function renderResult(r) {{
       document.getElementById('download-btn').style.display = 'inline-flex';
       document.getElementById('status-box').innerText =
-        `Done! Matched ${{r.matched_count}} fresh India jobs + ${{r.unmatched_count ?? 0}} unfiltered stored in Sheet 2. Excel saved: ${{r.excel_path}}` +
+        `Done! Matched ${{r.matched_count}} fresh India jobs + ${{r.unmatched_count ?? 0}} unmatched stored in SQLite & Sheet 2. Excel saved: ${{r.excel_path}}` +
         (r.email_sent ? ` | Email: ${{r.email_message}}` : '');
       document.getElementById('source-summary').innerText =
         (r.statuses || []).map(s => `${{s.source}}: ${{s.fetched_count}} (${{s.status}})`).join('  •  ');
@@ -1299,6 +1423,10 @@ async def dashboard() -> str:
           </tr>
         `).join('');
       }}
+      if (r.unmatched_jobs) {{
+        renderUnmatchedRows(r.unmatched_jobs);
+      }}
+      refreshDaemonStatus();
     }}
 
     async function exportFromSqlite() {{
@@ -1436,21 +1564,23 @@ async def dashboard() -> str:
       }} catch (e) {{}}
     }})();
 
-    function applyNaukriSnapshot(d) {{
-      const modePill = document.getElementById('naukri-mode-pill');
+    const PORTAL_LABELS = {{ naukri: 'Naukri.com', hirist: 'Hirist.tech' }};
+
+    function applyPortalSnapshot(portal, d) {{
+      const modePill = document.getElementById(`${{portal}}-mode-pill`);
       if (modePill) {{
         modePill.innerText = d.headless_mode ? 'HEADLESS' : 'DESKTOP';
       }}
-      const deskBtn = document.getElementById('naukri-desktop-btn');
+      const deskBtn = document.getElementById(`${{portal}}-desktop-btn`);
       if (deskBtn) {{
         deskBtn.style.display = d.desktop_display_available === false ? 'none' : 'inline-flex';
       }}
-      const otpRow = document.getElementById('naukri-otp-row');
+      const otpRow = document.getElementById(`${{portal}}-otp-row`);
       if (otpRow) {{
         otpRow.style.display = d.otp_required ? 'flex' : 'none';
       }}
 
-      const authPill = document.getElementById('naukri-auth-pill');
+      const authPill = document.getElementById(`${{portal}}-auth-pill`);
       if (d.account_accessible) {{
         authPill.innerText = d.account_name ? `ACCESSIBLE (${{d.account_name}})` : 'ACCESSIBLE';
         authPill.className = 'badge badge-running';
@@ -1458,77 +1588,79 @@ async def dashboard() -> str:
         authPill.innerText = 'LOGIN REQUIRED';
         authPill.className = 'badge badge-paused';
       }}
-      const runPill = document.getElementById('naukri-run-pill');
+      const runPill = document.getElementById(`${{portal}}-run-pill`);
       const st = d.search_state || 'idle';
       runPill.innerHTML = st === 'running' ? '<span class="dot"></span>RUNNING' : st.toUpperCase();
       runPill.className = 'badge ' + (st === 'running' ? 'badge-running' : (st === 'completed' ? 'badge' : 'badge-stopped'));
 
-      document.getElementById('naukri-activity').innerText = d.activity || '';
-      document.getElementById('n-pages').innerText = d.pages_scanned ?? 0;
-      document.getElementById('n-raw').innerText = d.raw_count ?? 0;
-      document.getElementById('n-matched').innerText = d.matched_count ?? 0;
-      document.getElementById('n-unmatched').innerText = d.unmatched_count ?? 0;
-      const hrChip = document.getElementById('n-hr');
+      document.getElementById(`${{portal}}-activity`).innerText = d.activity || '';
+      document.getElementById(`${{portal}}-pages`).innerText = d.pages_scanned ?? 0;
+      document.getElementById(`${{portal}}-raw`).innerText = d.raw_count ?? 0;
+      document.getElementById(`${{portal}}-matched`).innerText = d.matched_count ?? 0;
+      document.getElementById(`${{portal}}-unmatched`).innerText = d.unmatched_count ?? 0;
+      const hrChip = document.getElementById(`${{portal}}-hr`);
       if (hrChip) hrChip.innerText = d.hr_contacts_count ?? 0;
 
-      document.getElementById('naukri-start-btn').disabled = (st === 'running');
-      document.getElementById('naukri-stop-btn').disabled = (st !== 'running');
-      document.getElementById('naukri-dl-btn').style.display = d.last_excel_path ? 'inline-flex' : 'none';
+      document.getElementById(`${{portal}}-start-btn`).disabled = (st === 'running');
+      document.getElementById(`${{portal}}-stop-btn`).disabled = (st !== 'running');
+      document.getElementById(`${{portal}}-dl-btn`).style.display = d.last_excel_path ? 'inline-flex' : 'none';
     }}
 
-    async function refreshNaukriStatus() {{
+    async function refreshPortalStatus(portal) {{
       try {{
-        const resp = await fetch('/api/naukri/status');
-        applyNaukriSnapshot(await resp.json());
+        const resp = await fetch(`/api/${{portal}}/status`);
+        applyPortalSnapshot(portal, await resp.json());
       }} catch (e) {{}}
     }}
-    refreshNaukriStatus();
-    setInterval(refreshNaukriStatus, 2000);
+    ['naukri', 'hirist'].forEach(p => refreshPortalStatus(p));
+    setInterval(() => {{ ['naukri', 'hirist'].forEach(p => refreshPortalStatus(p)); }}, 2000);
 
-    async function naukriSendOtp() {{
-      const mobile = document.getElementById('naukri-mobile').value.trim();
-      if (!mobile) {{ showMiniToast('Enter your 10-digit Naukri mobile number.', 'warn'); return; }}
-      const btn = document.getElementById('naukri-hl-btn');
+    async function portalSendOtp(portal) {{
+      const label = PORTAL_LABELS[portal] || portal;
+      const mobile = document.getElementById(`${{portal}}-mobile`).value.trim();
+      if (!mobile) {{ showMiniToast(`Enter your 10-digit ${{label}} mobile number.`, 'warn'); return; }}
+      const btn = document.getElementById(`${{portal}}-hl-btn`);
       btn.disabled = true;
-      showMiniToast('Requesting Naukri OTP headlessly...', 'info');
+      showMiniToast(`Requesting ${{label}} OTP headlessly...`, 'info');
       try {{
-        const resp = await fetch('/api/naukri/send-otp', {{
+        const resp = await fetch(`/api/${{portal}}/send-otp`, {{
           method: 'POST',
           headers: {{ 'Content-Type': 'application/json' }},
           body: JSON.stringify({{ mobile }})
         }});
         const data = await resp.json();
-        applyNaukriSnapshot(data);
+        applyPortalSnapshot(portal, data);
         if (data.account_accessible) {{
-          showMiniToast('Naukri session is already active!', 'success');
+          showMiniToast(`${{label}} session is already active!`, 'success');
         }} else if (data.otp_required) {{
-          showMiniToast('OTP sent to your mobile — enter it below and click Verify OTP.', 'success');
-          const otpInput = document.getElementById('naukri-otp');
+          showMiniToast(`OTP sent to your mobile for ${{label}} — enter it below and click Verify OTP.`, 'success');
+          const otpInput = document.getElementById(`${{portal}}-otp`);
           if (otpInput) otpInput.focus();
         }} else {{
-          showMiniToast(data.last_error || 'Could not send OTP.', 'error');
+          showMiniToast(data.last_error || `Could not send ${{label}} OTP.`, 'error');
         }}
       }} finally {{
         btn.disabled = false;
       }}
     }}
 
-    async function naukriSubmitOtp() {{
-      const otp = document.getElementById('naukri-otp').value.trim();
+    async function portalSubmitOtp(portal) {{
+      const label = PORTAL_LABELS[portal] || portal;
+      const otp = document.getElementById(`${{portal}}-otp`).value.trim();
       if (!otp) {{ showMiniToast('Enter the OTP code.', 'warn'); return; }}
-      const btn = document.getElementById('naukri-otp-btn');
+      const btn = document.getElementById(`${{portal}}-otp-btn`);
       if (btn) btn.disabled = true;
       try {{
-        const resp = await fetch('/api/naukri/submit-otp', {{
+        const resp = await fetch(`/api/${{portal}}/submit-otp`, {{
           method: 'POST',
           headers: {{ 'Content-Type': 'application/json' }},
           body: JSON.stringify({{ otp }})
         }});
         const data = await resp.json();
-        applyNaukriSnapshot(data);
+        applyPortalSnapshot(portal, data);
         if (data.account_accessible) {{
-          document.getElementById('naukri-otp').value = '';
-          showMiniToast('Mobile OTP verified! Ready to start Naukri search.', 'success');
+          document.getElementById(`${{portal}}-otp`).value = '';
+          showMiniToast(`Mobile OTP verified! Ready to start ${{label}} search.`, 'success');
         }} else {{
           showMiniToast(data.last_error || 'OTP failed', 'error');
         }}
@@ -1537,58 +1669,65 @@ async def dashboard() -> str:
       }}
     }}
 
-    async function naukriImportCookies() {{
-      const cookies = document.getElementById('naukri-cookies').value.trim();
-      if (!cookies) {{ showMiniToast('Paste Naukri cookies first.', 'warn'); return; }}
-      showMiniToast('Importing Naukri cookies & verifying access...', 'info');
-      const resp = await fetch('/api/naukri/import-cookies', {{
+    async function portalImportCookies(portal) {{
+      const label = PORTAL_LABELS[portal] || portal;
+      const cookies = document.getElementById(`${{portal}}-cookies`).value.trim();
+      if (!cookies) {{ showMiniToast(`Paste ${{label}} cookies first.`, 'warn'); return; }}
+      showMiniToast(`Importing ${{label}} cookies & verifying access...`, 'info');
+      const resp = await fetch(`/api/${{portal}}/import-cookies`, {{
         method: 'POST',
         headers: {{ 'Content-Type': 'application/json' }},
         body: JSON.stringify({{ cookies }})
       }});
       const data = await resp.json();
-      applyNaukriSnapshot(data);
-      showMiniToast(data.account_accessible ? 'Naukri cookies verified!' : (data.last_error || 'Cookies not signed in'), data.account_accessible ? 'success' : 'error');
+      applyPortalSnapshot(portal, data);
+      showMiniToast(data.account_accessible ? `${{label}} cookies verified!` : (data.last_error || 'Cookies not signed in'), data.account_accessible ? 'success' : 'error');
     }}
 
-    async function naukriOpenLogin() {{
-      showMiniToast('Opening Naukri login browser window...', 'info');
-      const resp = await fetch('/api/naukri/open-login', {{ method: 'POST' }});
+    async function portalOpenLogin(portal) {{
+      const label = PORTAL_LABELS[portal] || portal;
+      showMiniToast(`Opening ${{label}} login browser window...`, 'info');
+      const resp = await fetch(`/api/${{portal}}/open-login`, {{ method: 'POST' }});
       const data = await resp.json();
-      if (!resp.ok) {{ showMiniToast(data.detail || 'Could not open Naukri window', 'error'); return; }}
-      applyNaukriSnapshot(data);
+      if (!resp.ok) {{ showMiniToast(data.detail || `Could not open ${{label}} window`, 'error'); return; }}
+      applyPortalSnapshot(portal, data);
     }}
 
-    async function naukriTestAccess() {{
-      showMiniToast('Testing Naukri account accessibility...', 'info');
-      const resp = await fetch('/api/naukri/test-access', {{ method: 'POST' }});
+    async function portalTestAccess(portal) {{
+      const label = PORTAL_LABELS[portal] || portal;
+      showMiniToast(`Testing ${{label}} account accessibility...`, 'info');
+      const resp = await fetch(`/api/${{portal}}/test-access`, {{ method: 'POST' }});
       const data = await resp.json();
-      applyNaukriSnapshot(data);
-      showMiniToast(data.account_accessible ? 'Naukri account verified accessible!' : 'Not logged in yet on Naukri.', data.account_accessible ? 'success' : 'warn');
+      applyPortalSnapshot(portal, data);
+      showMiniToast(data.account_accessible ? `${{label}} account verified accessible!` : `Not logged in yet on ${{label}}.`, data.account_accessible ? 'success' : 'warn');
     }}
 
-    async function naukriStartSearch() {{
-      const resp = await fetch('/api/naukri/start', {{
+    async function portalStartSearch(portal) {{
+      const label = PORTAL_LABELS[portal] || portal;
+      const resp = await fetch(`/api/${{portal}}/start`, {{
         method: 'POST',
         headers: {{ 'Content-Type': 'application/json' }},
         body: JSON.stringify(collectPayload())
       }});
       const data = await resp.json();
-      if (!resp.ok) {{ showMiniToast(data.detail || 'Could not start Naukri search', 'error'); return; }}
-      applyNaukriSnapshot(data);
-      showMiniToast('Naukri background search started! Click Stop anytime to export Excel.', 'success');
+      if (!resp.ok) {{ showMiniToast(data.detail || `Could not start ${{label}} search`, 'error'); return; }}
+      applyPortalSnapshot(portal, data);
+      showMiniToast(`${{label}} background search started! Click Stop anytime to export Excel.`, 'success');
     }}
 
-    async function naukriStopSearch() {{
-      showMiniToast('Stopping Naukri search & creating separate Naukri Excel...', 'warn');
-      const resp = await fetch('/api/naukri/stop', {{
+    async function portalStopSearch(portal) {{
+      const label = PORTAL_LABELS[portal] || portal;
+      showMiniToast(`Stopping ${{label}} search & creating separate ${{label}} Excel...`, 'warn');
+      const resp = await fetch(`/api/${{portal}}/stop`, {{
         method: 'POST',
         headers: {{ 'Content-Type': 'application/json' }},
         body: JSON.stringify(collectPayload())
       }});
       const data = await resp.json();
-      applyNaukriSnapshot(data);
-      showMiniToast(`Naukri Excel saved (${{data.matched_count}} matched, ${{data.unmatched_count}} unfiltered).`, 'success');
+      applyPortalSnapshot(portal, data);
+      refreshDaemonStatus();
+      loadUnmatchedJobs();
+      showMiniToast(`${{label}} Excel saved (${{data.matched_count}} matched, ${{data.unmatched_count}} unmatched stored).`, 'success');
     }}
   </script>
 </body>
@@ -1839,68 +1978,91 @@ async def api_download_latest() -> FileResponse:
     )
 
 
-@app.get("/api/naukri/status")
-async def api_naukri_status() -> JSONResponse:
-    return JSONResponse(naukri_worker.status_snapshot())
+def _get_portal_worker(portal: Literal["naukri", "hirist"]):
+    return naukri_worker if portal == "naukri" else hirist_worker
 
 
-@app.post("/api/naukri/open-login")
-async def api_naukri_open_login() -> JSONResponse:
+@app.get("/api/jobs")
+async def api_list_jobs(
+    match_status: str = "",
+    source: str = "",
+    search: str = "",
+    limit: int = 300,
+) -> JSONResponse:
+    rows = db.query_jobs_by_category(
+        match_status=match_status or None,
+        source_filter=source,
+        search=search,
+        limit=min(max(limit, 1), 1000),
+    )
+    return JSONResponse({"jobs": rows, "stats": db.get_stats()})
+
+
+@app.get("/api/{portal}/status")
+async def api_portal_status(portal: Literal["naukri", "hirist"]) -> JSONResponse:
+    return JSONResponse(_get_portal_worker(portal).status_snapshot())
+
+
+@app.post("/api/{portal}/open-login")
+async def api_portal_open_login(portal: Literal["naukri", "hirist"]) -> JSONResponse:
     try:
-        return JSONResponse(await naukri_worker.open_login_window())
+        return JSONResponse(await _get_portal_worker(portal).open_login_window())
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
 
 
-@app.post("/api/naukri/send-otp")
-async def api_naukri_send_otp(req: NaukriMobileRequest) -> JSONResponse:
-    return JSONResponse(await naukri_worker.request_mobile_otp(req.mobile))
+@app.post("/api/{portal}/send-otp")
+async def api_portal_send_otp(portal: Literal["naukri", "hirist"], req: NaukriMobileRequest) -> JSONResponse:
+    return JSONResponse(await _get_portal_worker(portal).request_mobile_otp(req.mobile))
 
 
-@app.post("/api/naukri/submit-otp")
-async def api_naukri_submit_otp(req: NaukriOtpRequest) -> JSONResponse:
-    return JSONResponse(await naukri_worker.submit_otp(req.otp))
+@app.post("/api/{portal}/submit-otp")
+async def api_portal_submit_otp(portal: Literal["naukri", "hirist"], req: NaukriOtpRequest) -> JSONResponse:
+    return JSONResponse(await _get_portal_worker(portal).submit_otp(req.otp))
 
 
-@app.post("/api/naukri/import-cookies")
-async def api_naukri_import_cookies(req: NaukriCookiesRequest) -> JSONResponse:
-    return JSONResponse(await naukri_worker.import_cookies(req.cookies))
+@app.post("/api/{portal}/import-cookies")
+async def api_portal_import_cookies(portal: Literal["naukri", "hirist"], req: NaukriCookiesRequest) -> JSONResponse:
+    return JSONResponse(await _get_portal_worker(portal).import_cookies(req.cookies))
 
 
-@app.post("/api/naukri/test-access")
-async def api_naukri_test_access() -> JSONResponse:
-    return JSONResponse(await naukri_worker.test_account_access())
+@app.post("/api/{portal}/test-access")
+async def api_portal_test_access(portal: Literal["naukri", "hirist"]) -> JSONResponse:
+    return JSONResponse(await _get_portal_worker(portal).test_account_access())
 
 
-@app.post("/api/naukri/start")
-async def api_naukri_start(req: SearchRequest) -> JSONResponse:
-    if not naukri_worker.account_accessible:
+@app.post("/api/{portal}/start")
+async def api_portal_start(portal: Literal["naukri", "hirist"], req: SearchRequest) -> JSONResponse:
+    worker = _get_portal_worker(portal)
+    if not worker.account_accessible:
+        label = "Naukri" if portal == "naukri" else "Hirist.tech"
         raise HTTPException(
             status_code=400,
-            detail="Please click '1. Open Naukri Login' and '2. Test Account Access' first.",
+            detail=f"Please log in to {label} (Send OTP + Verify OTP, or Test Account Access) first.",
         )
     profile = _request_to_profile(req)
     save_profile(profile)
     criteria = _profile_to_criteria(profile)
-    return JSONResponse(naukri_worker.start_background_search(criteria))
+    return JSONResponse(worker.start_background_search(criteria))
 
 
-@app.post("/api/naukri/stop")
-async def api_naukri_stop(req: SearchRequest) -> JSONResponse:
+@app.post("/api/{portal}/stop")
+async def api_portal_stop(portal: Literal["naukri", "hirist"], req: SearchRequest) -> JSONResponse:
     profile = _request_to_profile(req)
     save_profile(profile)
     criteria = _profile_to_criteria(profile)
-    return JSONResponse(await naukri_worker.stop_and_export(criteria))
+    return JSONResponse(await _get_portal_worker(portal).stop_and_export(criteria))
 
 
-@app.get("/api/naukri/download-latest")
-async def api_naukri_download_latest() -> FileResponse:
-    latest = DEFAULT_OUTPUT_DIR / "latest_naukri_jobs.xlsx"
+@app.get("/api/{portal}/download-latest")
+async def api_portal_download_latest(portal: Literal["naukri", "hirist"]) -> FileResponse:
+    worker = _get_portal_worker(portal)
+    latest = DEFAULT_OUTPUT_DIR / worker.LATEST_FILENAME
     if not latest.exists():
-        raise HTTPException(status_code=404, detail="No Naukri Excel report generated yet.")
+        raise HTTPException(status_code=404, detail=f"No {worker.PORTAL_NAME} Excel report generated yet.")
     return FileResponse(
         path=str(latest),
-        filename="latest_naukri_jobs.xlsx",
+        filename=worker.LATEST_FILENAME,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
 

@@ -8,6 +8,7 @@ data/resumes/*
 data/cache/*
 !data/cache/.gitkeep
 data/naukri_browser_profile/
+data/hirist_browser_profile/
 data/*.db
 data/*.db-wal
 data/*.db-shm

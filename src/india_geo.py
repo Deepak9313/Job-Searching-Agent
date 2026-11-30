@@ -217,9 +217,15 @@ def is_india_job(location: str, description: str = "", source_is_india_board: bo
         if "multiple" not in loc.lower() and not has_india_location(desc_head):
             return False
 
-    # On India-specific boards (Naukri, LinkedIn geoId=India), blank/Remote means India
+    # On India-specific boards (Naukri, Hirist, LinkedIn geoId=India), blank/Remote/Multiple Locations means India
     if source_is_india_board:
-        if not loc or "remote" in loc.lower() or "work from home" in loc.lower() or "wfh" in loc.lower():
+        if (
+            not loc
+            or "remote" in loc.lower()
+            or "work from home" in loc.lower()
+            or "wfh" in loc.lower()
+            or "multiple locations" in loc.lower()
+        ):
             return not any(pat.search(loc) for pat in _WORD_BOUNDARY_FOREIGN)
 
     # On global career pages / ATS, require explicit India location or Remote + India/IST mention

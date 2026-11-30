@@ -106,6 +106,23 @@ def _serialize_result(
             }
             for j in ranked_jobs[:100]
         ],
+        "unmatched_jobs": [
+            {
+                "title": j.title,
+                "designation": j.designation or j.title,
+                "company": j.company,
+                "location": j.location,
+                "experience": j.experience_text,
+                "apply_link": j.apply_link,
+                "source": j.source,
+                "relevance_score": j.relevance_score,
+                "filter_reason": reason,
+                "description": (j.description or "")[:240],
+                "posted_raw": j.posted_raw,
+                "hr_contact": j.hr_contact,
+            }
+            for j, reason in unmatched_jobs[:250]
+        ],
     }
 
 
@@ -128,6 +145,7 @@ def export_from_sqlite(
     db_jobs = database.query_jobs(max_age_days=MAX_JOB_AGE_DAYS, limit=10000)
     stats = database.get_stats()
     ranked_jobs, unmatched_jobs = partition_and_rank_jobs(db_jobs, criteria)
+    database.upsert_categorized_jobs(ranked_jobs, unmatched_jobs)
 
     statuses = [
         SourceStatus(
@@ -298,7 +316,11 @@ async def run_job_search(
             source_counts=dict(source_counts),
         )
         database.upsert_jobs(live_jobs)
-        hr_candidates = [j for j in live_jobs if j.hr_contact or "naukri" in (j.source or "").lower()]
+        hr_candidates = [
+            j
+            for j in live_jobs
+            if j.hr_contact or "naukri" in (j.source or "").lower() or "hirist" in (j.source or "").lower()
+        ]
         if hr_candidates:
             hr_database.upsert_hr_from_jobs(hr_candidates, search_keywords=criteria.keywords)
         try:
@@ -340,6 +362,7 @@ async def run_job_search(
         source_counts=dict(source_counts),
     )
     ranked_jobs, unmatched_jobs = partition_and_rank_jobs(combined_raw, criteria)
+    database.upsert_categorized_jobs(ranked_jobs, unmatched_jobs)
 
     notify(
         f"Generating Excel ({len(ranked_jobs)} matched + {len(unmatched_jobs)} unfiltered in separate sheet)...",
