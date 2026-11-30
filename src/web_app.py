@@ -24,6 +24,7 @@ from src.agent import (
     run_job_search,
     save_profile,
 )
+from src.auto_apply_worker import AutoApplyWorker
 from src.background_worker import BackgroundCrawlerDaemon
 from src.company_registry import (
     DEFAULT_COMPANIES_CSV,
@@ -51,6 +52,7 @@ daemon = BackgroundCrawlerDaemon(
 )
 naukri_worker = NaukriSessionWorker(db=db, hr_db=hr_db, output_dir=DEFAULT_OUTPUT_DIR)
 hirist_worker = HiristSessionWorker(db=db, hr_db=hr_db, output_dir=DEFAULT_OUTPUT_DIR)
+auto_apply_worker = AutoApplyWorker(naukri_worker=naukri_worker, hirist_worker=hirist_worker, output_dir=DEFAULT_OUTPUT_DIR)
 
 RESUME_DIR = BASE_DIR / "data" / "resumes"
 RESUME_DIR.mkdir(parents=True, exist_ok=True)
@@ -104,6 +106,7 @@ async def lifespan(_app: FastAPI):
     try:
         yield
     finally:
+        await auto_apply_worker.shutdown()
         await daemon.stop()
         await naukri_worker.shutdown()
         await hirist_worker.shutdown()
@@ -150,6 +153,10 @@ class NaukriOtpRequest(BaseModel):
 
 class NaukriCookiesRequest(BaseModel):
     cookies: str
+
+
+class AutoApplyAnswerRequest(BaseModel):
+    answers: dict[str, str | list[str]]
 
 
 def _render_login_html(error_msg: str = "") -> str:
@@ -902,6 +909,44 @@ async def dashboard() -> str:
       </div>
     </div>
 
+    <div class="daemon-bar" style="background: linear-gradient(135deg, rgba(180, 83, 9, 0.28), rgba(17, 25, 43, 0.94)); border-color: rgba(251, 191, 36, 0.35);">
+      <div style="flex: 1; min-width: 280px;">
+        <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+          <strong style="font-size:1.02rem;">Auto-Apply from Uploaded Excel (Naukri &amp; Hirist)</strong>
+          <span class="badge badge-stopped" id="aa-state-pill">IDLE</span>
+        </div>
+        <div id="aa-activity" style="margin-top:6px; font-size:0.88rem; color:#fde68a;">Upload an Excel (.xlsx) or CSV containing Naukri / Hirist job URLs. If a job asks screening questions, you will be prompted right here.</div>
+        <div class="metric-strip">
+          <div class="metric-chip">Total<strong id="aa-total">0</strong></div>
+          <div class="metric-chip">Applied<strong id="aa-applied">0</strong></div>
+          <div class="metric-chip">Already Applied<strong id="aa-already">0</strong></div>
+          <div class="metric-chip">Not Applied<strong id="aa-not-applied">0</strong></div>
+          <div class="metric-chip">Pending<strong id="aa-pending">0</strong></div>
+        </div>
+        <div class="naukri-auth-box" style="border-color: rgba(251, 191, 36, 0.28);">
+          <div class="naukri-cred-grid">
+            <input type="file" id="aa-file" accept=".xlsx,.csv" />
+            <button class="btn btn-primary" id="aa-start-btn" onclick="aaUploadAndStart()">Upload Excel &amp; Auto-Apply</button>
+          </div>
+          <div id="aa-qa-box" style="display:none; margin-top:12px; padding:12px; border-radius:10px; background:rgba(30, 41, 59, 0.92); border:1px solid rgba(56, 189, 248, 0.55);">
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
+              <strong style="color:#7dd3fc;">Recruiter Question Required</strong>
+              <span class="pill" id="aa-qa-job-meta"></span>
+            </div>
+            <div id="aa-qa-fields"></div>
+            <div style="display:flex; gap:8px; margin-top:10px; flex-wrap:wrap;">
+              <button class="btn btn-success" id="aa-qa-submit-btn" onclick="aaSubmitAnswer()">Submit Answer &amp; Continue</button>
+              <button class="btn btn-warn" onclick="aaSkipJob()">Skip This Job</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="naukri-actions" style="display:flex; gap:8px; flex-wrap:wrap;">
+        <button class="btn btn-warn" id="aa-stop-btn" onclick="aaStop()" disabled>Stop Auto-Apply</button>
+        <a class="btn btn-success" id="aa-dl-btn" href="/api/auto-apply/download-latest" style="display:none;">Download Apply Status (.xlsx)</a>
+      </div>
+    </div>
+
     <div class="grid">
       <div class="card">
         <h2><span class="step-num">1</span> Search Criteria (Keywords, Location, Experience)</h2>
@@ -977,6 +1022,7 @@ async def dashboard() -> str:
         <div class="tabs">
           <button class="tab-btn active" id="tab-jobs-btn" onclick="switchTab('jobs')">Fresh India Job Results</button>
           <button class="tab-btn" id="tab-unmatched-btn" onclick="switchTab('unmatched')">Unmatched Jobs (Stored)</button>
+          <button class="tab-btn" id="tab-aa-btn" onclick="switchTab('autoapply')">Auto-Apply Status</button>
           <button class="tab-btn" id="tab-hr-btn" onclick="switchTab('hr')">HR Contacts (Naukri &amp; Hirist DB)</button>
           <button class="tab-btn" id="tab-comp-btn" onclick="switchTab('companies')">SQLite Company Directory</button>
         </div>
@@ -1049,6 +1095,32 @@ async def dashboard() -> str:
             </thead>
             <tbody id="unmatched-body">
               <tr><td colspan="9" style="color: var(--muted);">Loading stored unmatched jobs from <code>data/jobs_hunter.db</code>...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="panel-aa" style="display:none;">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
+          <span style="color: var(--muted); font-size: 0.85rem;">Live tracking of uploaded job URLs: which jobs were applied vs not applied, plus screening Q&amp;A history.</span>
+          <a class="btn btn-success" href="/api/auto-apply/download-latest">Download Apply Status Excel (.xlsx)</a>
+        </div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Job Title</th>
+                <th>Company</th>
+                <th>Portal</th>
+                <th>Status</th>
+                <th>Reason / Notes</th>
+                <th>Questions &amp; Answers</th>
+                <th>URL</th>
+              </tr>
+            </thead>
+            <tbody id="aa-body">
+              <tr><td colspan="8" style="color: var(--muted);">Upload an Excel/CSV in the Auto-Apply card above to begin.</td></tr>
             </tbody>
           </table>
         </div>
@@ -1150,10 +1222,12 @@ async def dashboard() -> str:
     function switchTab(tab) {{
       const isJobs = tab === 'jobs';
       const isUnmatched = tab === 'unmatched';
+      const isAa = tab === 'autoapply';
       const isHr = tab === 'hr';
       const isComp = tab === 'companies';
       document.getElementById('panel-jobs').style.display = isJobs ? 'block' : 'none';
       document.getElementById('panel-unmatched').style.display = isUnmatched ? 'block' : 'none';
+      document.getElementById('panel-aa').style.display = isAa ? 'block' : 'none';
       document.getElementById('panel-hr').style.display = isHr ? 'block' : 'none';
       document.getElementById('panel-companies').style.display = isComp ? 'block' : 'none';
       document.getElementById('unmatched-search-wrap').style.display = isUnmatched ? 'flex' : 'none';
@@ -1161,9 +1235,11 @@ async def dashboard() -> str:
       document.getElementById('hr-search-wrap').style.display = isHr ? 'flex' : 'none';
       document.getElementById('tab-jobs-btn').classList.toggle('active', isJobs);
       document.getElementById('tab-unmatched-btn').classList.toggle('active', isUnmatched);
+      document.getElementById('tab-aa-btn').classList.toggle('active', isAa);
       document.getElementById('tab-hr-btn').classList.toggle('active', isHr);
       document.getElementById('tab-comp-btn').classList.toggle('active', isComp);
       if (isUnmatched) loadUnmatchedJobs();
+      if (isAa) refreshAutoApplyStatus();
       if (isComp) loadCompaniesPreview();
       if (isHr) loadHrContacts();
     }}
@@ -1729,6 +1805,171 @@ async def dashboard() -> str:
       loadUnmatchedJobs();
       showMiniToast(`${{label}} Excel saved (${{data.matched_count}} matched, ${{data.unmatched_count}} unmatched stored).`, 'success');
     }}
+
+    let _renderedQaKey = '';
+    let _activeQaItems = [];
+
+    function _escHtml(val) {{
+      return String(val ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }}
+
+    function applyAutoApplySnapshot(d) {{
+      const st = d.state || 'idle';
+      const pill = document.getElementById('aa-state-pill');
+      if (pill) {{
+        pill.innerHTML = (st === 'running' || st === 'waiting_for_answer') ? `<span class="dot"></span>${{st.replace(/_/g, ' ').toUpperCase()}}` : st.toUpperCase();
+        pill.className = 'badge ' + (st === 'running' ? 'badge-running' : (st === 'waiting_for_answer' ? 'badge-paused' : (st === 'completed' ? 'badge' : 'badge-stopped')));
+      }}
+      document.getElementById('aa-activity').innerText = d.activity || '';
+      document.getElementById('aa-total').innerText = d.total_count ?? 0;
+      document.getElementById('aa-applied').innerText = d.applied_count ?? 0;
+      document.getElementById('aa-already').innerText = d.already_applied_count ?? 0;
+      document.getElementById('aa-not-applied').innerText = (d.not_applied_count ?? 0) + (d.skipped_count ?? 0);
+      document.getElementById('aa-pending').innerText = d.pending_count ?? 0;
+
+      const busy = (st === 'running' || st === 'waiting_for_answer' || st === 'stopping');
+      document.getElementById('aa-start-btn').disabled = busy;
+      document.getElementById('aa-stop-btn').disabled = !busy;
+      document.getElementById('aa-dl-btn').style.display = d.last_excel_path ? 'inline-flex' : 'none';
+
+      const qaBox = document.getElementById('aa-qa-box');
+      if (st === 'waiting_for_answer' && d.pending_question) {{
+        qaBox.style.display = 'block';
+        const pq = d.pending_question;
+        const qaKey = JSON.stringify(pq);
+        if (qaKey !== _renderedQaKey) {{
+          _renderedQaKey = qaKey;
+          _activeQaItems = pq.questions || [];
+          document.getElementById('aa-qa-job-meta').innerText = `${{pq.portal}} • ${{pq.company}} — ${{pq.title}}`;
+          const fieldsEl = document.getElementById('aa-qa-fields');
+          fieldsEl.innerHTML = _activeQaItems.map((q, idx) => {{
+            const qid = _escHtml(q.id || `q_${{idx}}`);
+            const prompt = _escHtml(q.prompt || `Question ${{idx + 1}}`);
+            const opts = q.options || [];
+            if ((q.field_type === 'radio' || q.field_type === 'checkbox') && opts.length) {{
+              const inputType = q.field_type === 'checkbox' ? 'checkbox' : 'radio';
+              return `
+                <div style="margin-top:8px;">
+                  <label style="color:#e2e8f0; margin-top:4px;">${{prompt}}</label>
+                  <div style="display:flex; gap:10px; flex-wrap:wrap; margin-top:4px;">
+                    ${{opts.map(opt => `<label style="display:inline-flex; align-items:center; gap:5px; margin:0; color:#cbd5e1; cursor:pointer;"><input type="${{inputType}}" name="aa-q-${{qid}}" value="${{_escHtml(opt)}}" style="width:auto;" /> ${{_escHtml(opt)}}</label>`).join('')}}
+                  </div>
+                  <input type="text" id="aa-q-custom-${{qid}}" placeholder="Or type custom answer..." style="margin-top:6px;" />
+                </div>`;
+            }}
+            if (q.field_type === 'select' && opts.length) {{
+              return `
+                <div style="margin-top:8px;">
+                  <label style="color:#e2e8f0; margin-top:4px;">${{prompt}}</label>
+                  <select id="aa-q-sel-${{qid}}">
+                    <option value="">-- Select --</option>
+                    ${{opts.map(opt => `<option value="${{_escHtml(opt)}}">${{_escHtml(opt)}}</option>`).join('')}}
+                  </select>
+                </div>`;
+            }}
+            return `
+              <div style="margin-top:8px;">
+                <label style="color:#e2e8f0; margin-top:4px;">${{prompt}}</label>
+                <input type="text" id="aa-q-txt-${{qid}}" placeholder="Type your answer..." />
+              </div>`;
+          }}).join('');
+        }}
+      }} else {{
+        qaBox.style.display = 'none';
+        _renderedQaKey = '';
+        _activeQaItems = [];
+      }}
+
+      const tbody = document.getElementById('aa-body');
+      const items = d.jobs || [];
+      if (tbody && items.length) {{
+        tbody.innerHTML = items.map(j => {{
+          const badgeCls = (j.status === 'Applied' || j.status === 'Already Applied')
+            ? 'badge-running'
+            : (j.status === 'Not Applied' || j.status === 'Skipped' ? 'badge-stopped' : 'badge-paused');
+          const qaTxt = (j.qa_history || []).join(' | ') || '-';
+          return `
+            <tr>
+              <td>${{j.index}}</td>
+              <td><strong>${{_escHtml(j.title || '-')}}</strong></td>
+              <td>${{_escHtml(j.company || '-')}}</td>
+              <td>${{_escHtml(j.portal)}}</td>
+              <td><span class="badge ${{badgeCls}}">${{_escHtml(j.status)}}</span></td>
+              <td>${{_escHtml(j.reason || '-')}}</td>
+              <td><small style="color:var(--muted);">${{_escHtml(qaTxt)}}</small></td>
+              <td><a class="apply-link" href="${{_escHtml(j.url)}}" target="_blank" rel="noopener">Open &#8599;</a></td>
+            </tr>`;
+        }}).join('');
+      }}
+    }}
+
+    async function refreshAutoApplyStatus() {{
+      try {{
+        const resp = await fetch('/api/auto-apply/status');
+        applyAutoApplySnapshot(await resp.json());
+      }} catch (e) {{}}
+    }}
+    refreshAutoApplyStatus();
+    setInterval(refreshAutoApplyStatus, 1800);
+
+    async function aaUploadAndStart() {{
+      const fileInput = document.getElementById('aa-file');
+      if (!fileInput.files.length) {{ showMiniToast('Select an Excel (.xlsx) or CSV file with job URLs first.', 'warn'); return; }}
+      const fd = new FormData();
+      fd.append('file', fileInput.files[0]);
+      showMiniToast('Uploading Excel & starting auto-apply...', 'info');
+      const resp = await fetch('/api/auto-apply/upload-and-start', {{ method: 'POST', body: fd }});
+      const data = await resp.json();
+      if (!resp.ok) {{ showMiniToast(data.detail || 'Could not start auto-apply', 'error'); return; }}
+      applyAutoApplySnapshot(data);
+      switchTab('autoapply');
+      showMiniToast(`Auto-apply started for ${{data.total_count}} job URL(s)!`, 'success');
+    }}
+
+    async function aaSubmitAnswer() {{
+      const answers = {{}};
+      _activeQaItems.forEach((q, idx) => {{
+        const qid = q.id || `q_${{idx}}`;
+        if (q.field_type === 'radio') {{
+          const checked = document.querySelector(`input[name="aa-q-${{qid}}"]:checked`);
+          const custom = document.getElementById(`aa-q-custom-${{qid}}`);
+          answers[qid] = (checked ? checked.value : '') || (custom ? custom.value.trim() : '');
+        }} else if (q.field_type === 'checkbox') {{
+          const checked = Array.from(document.querySelectorAll(`input[name="aa-q-${{qid}}"]:checked`)).map(el => el.value);
+          const custom = document.getElementById(`aa-q-custom-${{qid}}`);
+          answers[qid] = checked.length ? checked : (custom ? custom.value.trim() : '');
+        }} else if (q.field_type === 'select') {{
+          const sel = document.getElementById(`aa-q-sel-${{qid}}`);
+          answers[qid] = sel ? sel.value : '';
+        }} else {{
+          const txt = document.getElementById(`aa-q-txt-${{qid}}`);
+          answers[qid] = txt ? txt.value.trim() : '';
+        }}
+      }});
+      const resp = await fetch('/api/auto-apply/answer', {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{ answers }})
+      }});
+      applyAutoApplySnapshot(await resp.json());
+      showMiniToast('Answer submitted to job portal!', 'success');
+    }}
+
+    async function aaSkipJob() {{
+      const resp = await fetch('/api/auto-apply/skip', {{ method: 'POST' }});
+      applyAutoApplySnapshot(await resp.json());
+      showMiniToast('Skipped current job.', 'warn');
+    }}
+
+    async function aaStop() {{
+      const resp = await fetch('/api/auto-apply/stop', {{ method: 'POST' }});
+      applyAutoApplySnapshot(await resp.json());
+      showMiniToast('Auto-apply stopped & status Excel saved.', 'warn');
+    }}
   </script>
 </body>
 </html>"""
@@ -1996,6 +2237,56 @@ async def api_list_jobs(
         limit=min(max(limit, 1), 1000),
     )
     return JSONResponse({"jobs": rows, "stats": db.get_stats()})
+
+
+@app.get("/api/auto-apply/status")
+async def api_auto_apply_status() -> JSONResponse:
+    return JSONResponse(auto_apply_worker.status_snapshot())
+
+
+@app.post("/api/auto-apply/upload-and-start")
+async def api_auto_apply_upload(file: UploadFile = File(...)) -> JSONResponse:
+    suffix = Path(file.filename or "jobs.xlsx").suffix.lower()
+    if suffix not in {".xlsx", ".csv"}:
+        raise HTTPException(status_code=400, detail="Upload an .xlsx or .csv file containing job URLs.")
+    tmp_path = BASE_DIR / "data" / "cache" / f"auto_apply_{Path(file.filename or 'jobs.xlsx').name}"
+    tmp_path.parent.mkdir(parents=True, exist_ok=True)
+    with tmp_path.open("wb") as out:
+        shutil.copyfileobj(file.file, out)
+    try:
+        snapshot = auto_apply_worker.start_from_file(tmp_path)
+        return JSONResponse(snapshot)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+@app.post("/api/auto-apply/answer")
+async def api_auto_apply_answer(req: AutoApplyAnswerRequest) -> JSONResponse:
+    return JSONResponse(auto_apply_worker.submit_answers(req.answers))
+
+
+@app.post("/api/auto-apply/skip")
+async def api_auto_apply_skip() -> JSONResponse:
+    return JSONResponse(auto_apply_worker.skip_current_job())
+
+
+@app.post("/api/auto-apply/stop")
+async def api_auto_apply_stop() -> JSONResponse:
+    return JSONResponse(await auto_apply_worker.stop())
+
+
+@app.get("/api/auto-apply/download-latest")
+async def api_auto_apply_download_latest() -> FileResponse:
+    latest = DEFAULT_OUTPUT_DIR / "latest_auto_apply_status.xlsx"
+    if not latest.exists():
+        raise HTTPException(status_code=404, detail="No Auto-Apply status Excel generated yet.")
+    return FileResponse(
+        path=str(latest),
+        filename="latest_auto_apply_status.xlsx",
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
 
 
 @app.get("/api/{portal}/status")
