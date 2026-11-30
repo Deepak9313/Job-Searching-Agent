@@ -19,6 +19,7 @@ from src.crawlers.base import (
 from src.hr_extractor import extract_hr_contacts
 from src.india_geo import is_india_job
 from src.models import JobListing, SourceStatus
+from src.portal_session_base import chunk_keywords_pairs
 
 
 def _naukri_slug(text: str) -> str:
@@ -100,8 +101,8 @@ async def crawl_naukri(
     max_pages: int = 3,
     timeout_seconds: float = 15.0,
 ) -> tuple[list[JobListing], SourceStatus]:
-    """Fetch recent India jobs from Naukri.com sorted by freshness."""
-    kw_query = " ".join(keywords[:5]).strip() or "software engineer"
+    """Fetch recent India jobs from Naukri.com across all 2-keyword comma-separated pairs."""
+    kw_chunks = chunk_keywords_pairs(keywords, pair_size=2)
     loc_clean = (location or "India").split(",")[0].strip()
     if loc_clean.lower() == "remote":
         loc_clean = "India"
@@ -115,57 +116,57 @@ async def crawl_naukri(
         "Referer": "https://www.naukri.com/",
     }
 
-    collected: list[JobListing] = []
+    collected_by_link: dict[str, JobListing] = {}
     blocked = False
     last_error = ""
 
     async with httpx.AsyncClient(headers=headers, timeout=timeout_seconds, follow_redirects=True) as client:
-        for page in range(1, max_pages + 1):
-            params = {
-                "noOfResults": 25,
-                "urlType": "search_by_keyword",
-                "searchType": "adv",
-                "keyword": kw_query,
-                "location": loc_clean,
-                "experience": exp_int,
-                "pageNo": page,
-                "sort": "date",
-                "seoKey": f"{_naukri_slug(kw_query)}-jobs-in-{_naukri_slug(loc_clean)}",
-            }
-            api_url = "https://www.naukri.com/jobapi/v3/search"
-            try:
-                resp = await client.get(api_url, params=params)
-                if resp.status_code == 200 and "application/json" in resp.headers.get("content-type", ""):
-                    page_jobs = _parse_naukri_json(resp.json())
-                    collected.extend(page_jobs)
-                    if len(page_jobs) < 10:
-                        break
-                else:
-                    # Fallback to public HTML page JSON-LD/state if API returns 406 or non-JSON
-                    if resp.status_code in {403, 406, 429}:
-                        last_error = f"API HTTP {resp.status_code}"
-                    html_url = (
-                        f"https://www.naukri.com/{_naukri_slug(kw_query)}-jobs-in-{_naukri_slug(loc_clean)}"
-                        f"?k={quote_plus(kw_query)}&l={quote_plus(loc_clean)}&experience={exp_int}"
-                        f"&nignbevent_src=jobsearchDeskGNB"
-                    )
-                    html_resp = await client.get(html_url, headers=DEFAULT_HEADERS)
-                    if html_resp.status_code in {403, 406, 429}:
-                        blocked = True
-                        last_error = f"HTTP {html_resp.status_code}"
-                        break
-                    if html_resp.status_code == 200:
-                        soup = BeautifulSoup(html_resp.text, "html.parser")
-                        for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
-                            try:
-                                data = json.loads(script.string or "{}")
-                                if isinstance(data, dict) and data.get("@type") == "ItemList":
-                                    for elem in data.get("itemListElement", []):
-                                        url = str(elem.get("url") or "")
-                                        name = str(elem.get("name") or "").strip()
-                                        if name and url:
-                                            collected.append(
-                                                JobListing(
+        for kw_query in kw_chunks:
+            for page in range(1, max_pages + 1):
+                params = {
+                    "noOfResults": 25,
+                    "urlType": "search_by_keyword",
+                    "searchType": "adv",
+                    "keyword": kw_query,
+                    "location": loc_clean,
+                    "experience": exp_int,
+                    "pageNo": page,
+                    "sort": "date",
+                    "seoKey": f"{_naukri_slug(kw_query)}-jobs-in-{_naukri_slug(loc_clean)}",
+                }
+                api_url = "https://www.naukri.com/jobapi/v3/search"
+                try:
+                    resp = await client.get(api_url, params=params)
+                    if resp.status_code == 200 and "application/json" in resp.headers.get("content-type", ""):
+                        page_jobs = _parse_naukri_json(resp.json())
+                        for j in page_jobs:
+                            collected_by_link[j.apply_link] = j
+                        if len(page_jobs) < 10:
+                            break
+                    else:
+                        if resp.status_code in {403, 406, 429}:
+                            last_error = f"API HTTP {resp.status_code}"
+                        html_url = (
+                            f"https://www.naukri.com/{_naukri_slug(kw_query)}-jobs-in-{_naukri_slug(loc_clean)}"
+                            f"?k={quote_plus(kw_query)}&l={quote_plus(loc_clean)}&experience={exp_int}"
+                            f"&nignbevent_src=jobsearchDeskGNB"
+                        )
+                        html_resp = await client.get(html_url, headers=DEFAULT_HEADERS)
+                        if html_resp.status_code in {403, 406, 429}:
+                            blocked = True
+                            last_error = f"HTTP {html_resp.status_code}"
+                            break
+                        if html_resp.status_code == 200:
+                            soup = BeautifulSoup(html_resp.text, "html.parser")
+                            for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
+                                try:
+                                    data = json.loads(script.string or "{}")
+                                    if isinstance(data, dict) and data.get("@type") == "ItemList":
+                                        for elem in data.get("itemListElement", []):
+                                            url = str(elem.get("url") or "")
+                                            name = str(elem.get("name") or "").strip()
+                                            if name and url:
+                                                collected_by_link[url] = JobListing(
                                                     title=name,
                                                     company="Naukri Listing",
                                                     apply_link=url,
@@ -174,14 +175,14 @@ async def crawl_naukri(
                                                     designation=name,
                                                     description=f"{name} in {loc_clean}",
                                                 )
-                                            )
-                            except json.JSONDecodeError:
-                                continue
-                await asyncio.sleep(0.6)
-            except Exception as exc:
-                last_error = str(exc)
-                break
+                                except json.JSONDecodeError:
+                                    continue
+                    await asyncio.sleep(0.5)
+                except Exception as exc:
+                    last_error = str(exc)
+                    break
 
+    collected = list(collected_by_link.values())
     if blocked and not collected:
         return [], SourceStatus(
             source="Naukri.com",
@@ -194,5 +195,5 @@ async def crawl_naukri(
         source="Naukri.com",
         fetched_count=len(collected),
         status="partial" if blocked else "ok",
-        message=last_error or f"Fetched {len(collected)} Naukri India listings.",
+        message=last_error or f"Fetched {len(collected)} Naukri India listings across {len(kw_chunks)} 2-keyword pair(s).",
     )

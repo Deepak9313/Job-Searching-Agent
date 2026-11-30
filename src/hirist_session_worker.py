@@ -23,6 +23,7 @@ from src.portal_session_base import (
     BASE_DIR,
     DEFAULT_OUTPUT_DIR,
     PortalSessionWorker,
+    collect_search_keywords,
     has_desktop_display,
     parse_cookie_input as _base_parse_cookie_input,
 )
@@ -81,8 +82,13 @@ HIRIST_LOCATION_IDS: dict[str, tuple[str, str]] = {
 
 
 def parse_hirist_cookie_input(raw: str) -> list[dict]:
-    """Parse JSON cookie export or raw 'Cookie:' header into Playwright cookies for .hirist.tech."""
-    return _base_parse_cookie_input(raw, default_domain=".hirist.tech")
+    """Parse JSON cookie export or raw 'Cookie:' header into Playwright cookies for .hirist.tech & .hirist.com."""
+    text = (raw or "").strip()
+    if text.startswith("[") or text.startswith("{"):
+        return _base_parse_cookie_input(raw, default_domain=".hirist.tech")
+    tech_cookies = _base_parse_cookie_input(raw, default_domain=".hirist.tech")
+    com_cookies = _base_parse_cookie_input(raw, default_domain=".hirist.com")
+    return tech_cookies + com_cookies
 
 
 def _hirist_slug(text: str) -> str:
@@ -362,58 +368,106 @@ class HiristSessionWorker(PortalSessionWorker):
             except Exception:
                 continue
 
+    async def _has_visible_login_input(self, page) -> bool:
+        for sel in (
+            "div[role='dialog'] input[name='otpIdentifier']",
+            "input[name='otpIdentifier']",
+            "div[role='dialog'] input[placeholder*='Email or Mobile' i]",
+            "input[placeholder*='Email or Mobile' i]",
+            "div[role='dialog'] input[placeholder*='Mobile' i]",
+            "div[role='dialog'] input[type='tel']",
+            "div[role='dialog'] input[type='text']",
+            "div[role='dialog'] input[type='password']",
+        ):
+            loc = page.locator(sel)
+            try:
+                count = await loc.count()
+                for idx in range(count):
+                    if await loc.nth(idx).is_visible():
+                        return True
+            except Exception:
+                continue
+        return False
+
     async def _open_login_dialog(self, page) -> bool:
-        """Click the visible Login button on Hirist.tech to open the MUI login modal."""
-        dialog = page.locator("div[role='dialog']")
-        if await dialog.count() > 0 and await dialog.first.is_visible():
+        """Click the visible Login button on Hirist to open the MUI login modal (handles hydration delays)."""
+        if await self._has_visible_login_input(page):
             return True
 
-        await self._dismiss_overlays(page)
-        for sel in ("button:has-text('Login')", "a:has-text('Login')", "button:has-text('Login to your account')"):
-            btns = page.locator(sel)
-            count = await btns.count()
-            for idx in range(count):
-                b = btns.nth(idx)
-                try:
-                    if await b.is_visible():
-                        txt = (await b.inner_text()).strip().lower()
-                        if txt in {"login", "login to your account"}:
-                            await b.click()
-                            await asyncio.sleep(1.5)
-                            if await dialog.count() > 0 and await dialog.first.is_visible():
-                                return True
-                except Exception:
-                    continue
-        return await dialog.count() > 0 and await dialog.first.is_visible()
-
-    async def _inspect_login_state(self, page) -> tuple[bool, str]:
-        """Check whether the Hirist.tech session is authenticated via API validate + DOM."""
-        # 1. Authoritative check against Hirist auth validation endpoint
         try:
-            auth_data = await page.evaluate(
-                """async () => {
-                    try {
-                        const r = await fetch('https://gladiator.hirist.tech/auth/validate', { credentials: 'include' });
-                        if (!r.ok) return null;
-                        return await r.json();
-                    } catch (e) {
-                        return null;
-                    }
-                }"""
-            )
-            if isinstance(auth_data, dict) and not auth_data.get("error"):
-                user = auth_data.get("data") if isinstance(auth_data.get("data"), dict) else auth_data
-                name = str(
-                    user.get("name")
-                    or user.get("firstName")
-                    or user.get("fullName")
-                    or user.get("email")
-                    or user.get("mobile")
-                    or ""
-                ).strip()
-                return True, name or "Verified Hirist Account"
+            await page.wait_for_selector("button:has-text('Login'), a:has-text('Login')", timeout=10000)
         except Exception:
             pass
+
+        for _attempt in range(3):
+            await self._dismiss_overlays(page)
+            for sel in (
+                "header button:has-text('Login')",
+                "button:has-text('Login')",
+                "a:has-text('Login')",
+                "button:has-text('Login to your account')",
+            ):
+                btns = page.locator(sel)
+                try:
+                    count = await btns.count()
+                except Exception:
+                    count = 0
+                for idx in range(count):
+                    b = btns.nth(idx)
+                    try:
+                        if await b.is_visible():
+                            txt = (await b.inner_text()).strip().lower()
+                            if txt in {"login", "login to your account"}:
+                                await b.click()
+                                try:
+                                    await page.wait_for_selector(
+                                        "div[role='dialog'] input, input[name='otpIdentifier']",
+                                        timeout=3500,
+                                    )
+                                except Exception:
+                                    await asyncio.sleep(1.2)
+                                if await self._has_visible_login_input(page):
+                                    return True
+                    except Exception:
+                        continue
+            await asyncio.sleep(0.8)
+        return await self._has_visible_login_input(page)
+
+    async def _inspect_login_state(self, page) -> tuple[bool, str]:
+        """Check whether the Hirist session is authenticated via API validate + DOM."""
+        # 1. Authoritative check against Hirist auth validation endpoint (supports .com & .tech)
+        current_url = (getattr(page, "url", "") or "").lower()
+        validate_urls = (
+            ["https://gladiator.hirist.com/auth/validate", "https://gladiator.hirist.tech/auth/validate"]
+            if "hirist.com" in current_url
+            else ["https://gladiator.hirist.tech/auth/validate", "https://gladiator.hirist.com/auth/validate"]
+        )
+        for vurl in validate_urls:
+            try:
+                auth_data = await page.evaluate(
+                    f"""async () => {{
+                        try {{
+                            const r = await fetch('{vurl}', {{ credentials: 'include' }});
+                            if (!r.ok) return null;
+                            return await r.json();
+                        }} catch (e) {{
+                            return null;
+                        }}
+                    }}"""
+                )
+                if isinstance(auth_data, dict) and not auth_data.get("error"):
+                    user = auth_data.get("data") if isinstance(auth_data.get("data"), dict) else auth_data
+                    name = str(
+                        user.get("name")
+                        or user.get("firstName")
+                        or user.get("fullName")
+                        or user.get("email")
+                        or user.get("mobile")
+                        or ""
+                    ).strip()
+                    return True, name or "Verified Hirist Account"
+            except Exception:
+                continue
 
         # 2. Fallback DOM check
         try:
@@ -471,7 +525,7 @@ class HiristSessionWorker(PortalSessionWorker):
             try:
                 _ctx, page = await self._get_page(headless=True)
                 await page.goto("https://www.hirist.tech/", wait_until="domcontentloaded", timeout=30000)
-                await asyncio.sleep(2.0)
+                await asyncio.sleep(1.5)
 
                 ok, name_guess = await self._inspect_login_state(page)
                 if ok:
@@ -487,12 +541,14 @@ class HiristSessionWorker(PortalSessionWorker):
                     "div[role='dialog'] button:has-text('Use OTP')",
                     "div[role='dialog'] button:has-text('Login with OTP')",
                     "div[role='dialog'] span:has-text('Use OTP')",
+                    "button:has-text('Use OTP')",
+                    "button:has-text('Login with OTP')",
                 ):
                     loc = page.locator(otp_toggle).first
                     try:
                         if await loc.count() > 0 and await loc.is_visible():
                             await loc.click()
-                            await asyncio.sleep(0.5)
+                            await asyncio.sleep(0.6)
                             break
                     except Exception:
                         continue
@@ -501,23 +557,42 @@ class HiristSessionWorker(PortalSessionWorker):
                     page,
                     [
                         "div[role='dialog'] input[name='otpIdentifier']",
+                        "input[name='otpIdentifier']",
                         "div[role='dialog'] input[placeholder*='Email or Mobile' i]",
+                        "input[placeholder*='Email or Mobile' i]",
                         "div[role='dialog'] input[placeholder*='Mobile' i]",
+                        "input[placeholder*='Mobile Number' i]",
                         "div[role='dialog'] input[type='tel']",
+                        "input[type='tel']",
                         "div[role='dialog'] input[type='text']",
                     ],
                     digits,
                 )
                 if not mob_ok:
+                    body_low = ((await page.inner_text("body"))[:2500] if await page.locator("body").count() else "").lower()
+                    has_captcha = any(
+                        tok in body_low for tok in ("captcha", "verify you are human", "access denied", "cloudflare")
+                    ) or (await page.locator("iframe[src*='captcha' i], iframe[src*='recaptcha' i]").count() > 0)
                     self.account_accessible = False
-                    self.last_error = "Could not locate Hirist mobile number input (possible page block or layout change)."
+                    if has_captcha:
+                        self.last_error = (
+                            "Hirist requested CAPTCHA/human verification from this server. "
+                            "Log in on your browser and paste cookies into 'Import Cookies'."
+                        )
+                    else:
+                        self.last_error = (
+                            f"Could not locate Hirist mobile number input on {getattr(page, 'url', 'hirist')}. "
+                            "Use 'Open Desktop Browser Login' or 'Import Cookies'."
+                        )
                     self.activity = self.last_error
                     return self.status_snapshot()
 
                 clicked = False
                 for btn_sel in (
                     "div[role='dialog'] button:has-text('Get OTP')",
+                    "button:has-text('Get OTP')",
                     "div[role='dialog'] button:has-text('Send OTP')",
+                    "button:has-text('Send OTP')",
                     "div[role='dialog'] button:has-text('Request OTP')",
                     "div[role='dialog'] button:has-text('Continue')",
                     "div[role='dialog'] button[type='submit']",
@@ -606,10 +681,13 @@ class HiristSessionWorker(PortalSessionWorker):
         """Submit mobile OTP inside the active headless Hirist login modal."""
         return await self._submit_otp_common(
             otp=otp,
-            split_selector="div[role='dialog'] input[maxlength='1']",
+            split_selector="div[role='dialog'] input[maxlength='1'], input[maxlength='1']",
             single_selectors=[
                 "div[role='dialog'] input[placeholder*='OTP' i]",
                 "div[role='dialog'] input[name*='otp' i]",
+                "input[placeholder*='OTP' i]",
+                "input[name*='otp' i]",
+                "input[autocomplete='one-time-code']",
                 "div[role='dialog'] input[maxlength='6']",
                 "div[role='dialog'] input[maxlength='4']",
                 "div[role='dialog'] input[type='tel']",
@@ -620,11 +698,14 @@ class HiristSessionWorker(PortalSessionWorker):
                 "div[role='dialog'] button:has-text('Submit')",
                 "div[role='dialog'] button:has-text('Login')",
                 "div[role='dialog'] button[type='submit']",
+                "button:has-text('Verify OTP')",
+                "button:has-text('Verify')",
             ),
             error_selectors=(
                 "div[role='dialog'] p.Mui-error",
                 "div[role='dialog'] [role='alert']",
                 "div[role='dialog'] [class*='error' i]",
+                "p.Mui-error",
             ),
         )
 
@@ -724,7 +805,8 @@ class HiristSessionWorker(PortalSessionWorker):
         for job in jobs:
             if self._stop_event.is_set() or fetched >= max_fetch:
                 break
-            if job.hr_contact or "hirist.tech" not in (job.apply_link or "").lower():
+            link_low = (job.apply_link or "").lower()
+            if job.hr_contact or ("hirist.tech" not in link_low and "hirist.com" not in link_low):
                 continue
             fetched += 1
             try:
@@ -757,25 +839,26 @@ class HiristSessionWorker(PortalSessionWorker):
             except Exception:
                 continue
 
-    async def _search_loop(self, criteria: SearchCriteria) -> None:
-        raw_kws = [k.strip() for k in criteria.keywords if k.strip()]
-        if not raw_kws:
-            queries = ["software engineer"]
-        else:
-            # Search each keyword cleanly (joining multi-word titles produces overly narrow slugs)
-            queries = list(raw_kws)
-            if len(raw_kws) >= 2 and all(len(k.split()) == 1 for k in raw_kws[:2]):
-                queries.insert(0, " ".join(raw_kws[:2]))
-
-        loc_label, _loc_id = _normalize_hirist_location(criteria.location)
-        exp_float = float(criteria.experience_years or 0.0)
-
-        try:
-            ctx, page = await self._get_page(headless=self.headless_mode)
+    async def _run_hirist_worker(
+        self,
+        worker_idx: int,
+        total_workers: int,
+        kw_query: str,
+        ctx,
+        sem: asyncio.Semaphore,
+        criteria: SearchCriteria,
+        loc_label: str,
+        exp_float: float,
+    ) -> None:
+        """Run one Hirist keyword worker in its own tab and merge into single Excel + SQLite."""
+        async with sem:
+            if self._stop_event.is_set():
+                return
+            page = await ctx.new_page()
             captured_payloads: list[dict] = []
 
             async def _on_response(resp) -> None:
-                if "gladiator.hirist.tech/job/search" in resp.url and resp.status == 200:
+                if ("gladiator.hirist.tech/job/search" in resp.url or "gladiator.hirist.com/job/search" in resp.url) and resp.status == 200:
                     try:
                         payload = await resp.json()
                         if isinstance(payload, dict) and payload.get("data"):
@@ -784,36 +867,16 @@ class HiristSessionWorker(PortalSessionWorker):
                         pass
 
             page.on("response", lambda r: asyncio.create_task(_on_response(r)))
-
-            q_idx = 0
-            while not self._stop_event.is_set():
-                if page.is_closed():
-                    ctx, page = await self._get_page(headless=self.headless_mode)
-                    page.on("response", lambda r: asyncio.create_task(_on_response(r)))
-
-                kw_query = queries[q_idx % len(queries)]
-                q_idx += 1
-
-                captured_payloads.clear()
+            try:
                 target_url = build_hirist_search_url(kw_query, criteria.location, exp_float, page_no=1)
-                self.activity = f"Searching Hirist.tech for '{kw_query}' ({loc_label})..."
-
-                try:
-                    # Navigate directly to structured Hirist search URL (carries loc & exp filters cleanly)
-                    await page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
-                except Exception as nav_exc:
-                    if "closed" in str(nav_exc).lower():
-                        await self._close_context()
-                        ctx, page = await self._get_page(headless=self.headless_mode)
-                        page.on("response", lambda r: asyncio.create_task(_on_response(r)))
-                        await page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
-                    else:
-                        raise
+                self.activity = f"[W{worker_idx}/{total_workers}] Searching Hirist for '{kw_query}' ({loc_label})..."
+                await page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
 
                 page_no = 1
                 while not self._stop_event.is_set() and page_no <= 15:
                     self.activity = (
-                        f"Hirist '{kw_query}' page {page_no} ({len(self.raw_collected)} unique jobs collected)..."
+                        f"[W{worker_idx}/{total_workers}] Hirist '{kw_query}' p.{page_no} "
+                        f"({len(self.raw_collected)} unique jobs)..."
                     )
                     try:
                         await page.wait_for_selector("div.joblist-card-v2", timeout=9000)
@@ -821,7 +884,6 @@ class HiristSessionWorker(PortalSessionWorker):
                         pass
                     await asyncio.sleep(1.0)
 
-                    # Merge rich API JSON results (if intercepted) + DOM card results
                     merged_page: dict[str, JobListing] = {}
                     while captured_payloads:
                         payload = captured_payloads.pop(0)
@@ -838,15 +900,16 @@ class HiristSessionWorker(PortalSessionWorker):
 
                     if found:
                         await self._enrich_jobs_hr_contacts(ctx, found, max_fetch=6)
-                        for job in found:
-                            self.raw_collected[job.apply_link] = job
-                        # Store ALL jobs (fit + non-fit) in SQLite and categorize unmatched ones
-                        self._persist_categorized(found, criteria)
-                        self.export_hirist_excel(criteria)
-                        self.activity = (
-                            f"Hirist '{kw_query}' p.{page_no}: +{len(found)} jobs | Total: {len(self.raw_collected)} "
-                            f"({self.matched_count} matched, {self.unmatched_count} unmatched)"
-                        )
+                        async with self._export_lock:
+                            for job in found:
+                                self.raw_collected[job.apply_link] = job
+                            self._persist_categorized(found, criteria)
+                            self.export_hirist_excel(criteria)
+                            self.activity = (
+                                f"[W{worker_idx}/{total_workers}] '{kw_query}' p.{page_no}: +{len(found)} jobs | "
+                                f"Total: {len(self.raw_collected)} "
+                                f"({self.matched_count} matched, {self.unmatched_count} unmatched)"
+                            )
                         page_no += 1
                         if not await self._click_next_page(page):
                             break
@@ -857,10 +920,53 @@ class HiristSessionWorker(PortalSessionWorker):
                         if self._stop_event.is_set():
                             break
                         await asyncio.sleep(0.5)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.last_error = f"Hirist worker {worker_idx} ({kw_query}): {exc}"
+            finally:
+                try:
+                    if not page.is_closed():
+                        await page.close()
+                except Exception:
+                    pass
+
+    async def _search_loop(self, criteria: SearchCriteria) -> None:
+        queries = collect_search_keywords(criteria.keywords, criteria.resume_skills, fallback="software engineer")
+        loc_label, _loc_id = _normalize_hirist_location(criteria.location)
+        exp_float = float(criteria.experience_years or 0.0)
+
+        try:
+            ctx, _seed_page = await self._get_page(headless=self.headless_mode)
+            max_concurrent = min(len(queries), 3)
+
+            while not self._stop_event.is_set():
+                if getattr(_seed_page, "is_closed", lambda: True)():
+                    ctx, _seed_page = await self._get_page(headless=self.headless_mode)
+
+                sem = asyncio.Semaphore(max(1, max_concurrent))
+                self.activity = f"Running {len(queries)} Hirist keyword worker(s) into single Excel..."
+                worker_tasks = [
+                    asyncio.create_task(
+                        self._run_hirist_worker(
+                            idx,
+                            len(queries),
+                            kw_query,
+                            ctx,
+                            sem,
+                            criteria,
+                            loc_label,
+                            exp_float,
+                        )
+                    )
+                    for idx, kw_query in enumerate(queries, start=1)
+                ]
+                await asyncio.gather(*worker_tasks, return_exceptions=True)
 
                 self.cycles_completed += 1
                 self.activity = (
-                    f"Completed Hirist cycle for '{kw_query}' ({len(self.raw_collected)} jobs). Moving to next query..."
+                    f"Completed Hirist cycle {self.cycles_completed} across {len(queries)} keyword(s) "
+                    f"({len(self.raw_collected)} jobs). Waiting before next cycle..."
                 )
                 for _ in range(10):
                     if self._stop_event.is_set():
@@ -875,4 +981,5 @@ class HiristSessionWorker(PortalSessionWorker):
             self.activity = f"Hirist search stopped with error: {exc}"
         finally:
             if self.raw_collected:
-                self.export_hirist_excel(criteria)
+                async with self._export_lock:
+                    self.export_hirist_excel(criteria)

@@ -24,6 +24,8 @@ from src.portal_session_base import (
     BASE_DIR,
     DEFAULT_OUTPUT_DIR,
     PortalSessionWorker,
+    chunk_keywords_pairs,
+    collect_search_keywords,
     has_desktop_display,
     parse_cookie_input as _base_parse_cookie_input,
 )
@@ -567,40 +569,27 @@ class NaukriSessionWorker(PortalSessionWorker):
             except Exception:
                 continue
 
-    async def _search_loop(self, criteria: SearchCriteria) -> None:
-        raw_kws = [k.strip() for k in criteria.keywords if k.strip()]
-        if not raw_kws:
-            queries = ["software developer"]
-        elif len(raw_kws) == 1:
-            queries = raw_kws
-        else:
-            queries = [" ".join(raw_kws[:2])] + raw_kws
-
-        loc_clean = _normalize_naukri_location(criteria.location)
-        exp_int = max(0, int(round(criteria.experience_years)))
-
-        try:
-            ctx, page = await self._get_page(headless=self.headless_mode)
-
-            q_idx = 0
-            while not self._stop_event.is_set():
-                if page.is_closed():
-                    ctx, page = await self._get_page(headless=self.headless_mode)
-                kw_query = queries[q_idx % len(queries)]
-                q_idx += 1
-
-                try:
-                    submitted = await self._submit_search_via_ui(page, kw_query, loc_clean, exp_int)
-                except Exception as nav_exc:
-                    if "closed" in str(nav_exc).lower():
-                        await self._close_context()
-                        ctx, page = await self._get_page(headless=self.headless_mode)
-                        submitted = await self._submit_search_via_ui(page, kw_query, loc_clean, exp_int)
-                    else:
-                        raise
+    async def _run_naukri_worker(
+        self,
+        worker_idx: int,
+        total_workers: int,
+        kw_query: str,
+        ctx,
+        sem: asyncio.Semaphore,
+        criteria: SearchCriteria,
+        loc_clean: str,
+        exp_int: int,
+    ) -> None:
+        """Run one Naukri search worker for a 2-keyword comma-separated chunk and merge into one Excel."""
+        async with sem:
+            if self._stop_event.is_set():
+                return
+            page = await ctx.new_page()
+            try:
+                submitted = await self._submit_search_via_ui(page, kw_query, loc_clean, exp_int)
                 if not submitted or "jobs-in-" not in page.url.lower():
                     fallback_url = build_naukri_search_url(kw_query, loc_clean, exp_int)
-                    self.activity = f"Navigating to Naukri search results for '{kw_query}' in '{loc_clean}'..."
+                    self.activity = f"[Worker {worker_idx}/{total_workers}] Navigating to Naukri results for '{kw_query}'..."
                     await page.goto(fallback_url, wait_until="domcontentloaded", timeout=30000)
 
                 body_peek = (await page.inner_text("body"))[:600] if await page.locator("body").count() else ""
@@ -610,14 +599,19 @@ class NaukriSessionWorker(PortalSessionWorker):
                         await reload_btn.click()
                         await asyncio.sleep(2.0)
                     else:
-                        await page.goto(build_naukri_search_url(kw_query, loc_clean, exp_int), wait_until="domcontentloaded", timeout=30000)
+                        await page.goto(
+                            build_naukri_search_url(kw_query, loc_clean, exp_int),
+                            wait_until="domcontentloaded",
+                            timeout=30000,
+                        )
 
                 await self._try_sort_by_date_ui(page)
 
                 page_no = 1
                 while not self._stop_event.is_set() and page_no <= 15:
                     self.activity = (
-                        f"Naukri '{kw_query}' page {page_no} ({len(self.raw_collected)} unique jobs collected)..."
+                        f"[Worker {worker_idx}/{total_workers}] '{kw_query}' p.{page_no} "
+                        f"({len(self.raw_collected)} unique jobs)..."
                     )
                     try:
                         await page.wait_for_selector(
@@ -633,14 +627,16 @@ class NaukriSessionWorker(PortalSessionWorker):
 
                     if found:
                         await self._enrich_jobs_hr_contacts(ctx, found, max_fetch=8)
-                        for job in found:
-                            self.raw_collected[job.apply_link] = job
-                        self._persist_categorized(found, criteria)
-                        self.export_naukri_excel(criteria)
-                        self.activity = (
-                            f"'{kw_query}' p.{page_no}: +{len(found)} jobs | Total: {len(self.raw_collected)} "
-                            f"({self.matched_count} matched, {self.unmatched_count} unfiltered)"
-                        )
+                        async with self._export_lock:
+                            for job in found:
+                                self.raw_collected[job.apply_link] = job
+                            self._persist_categorized(found, criteria)
+                            self.export_naukri_excel(criteria)
+                            self.activity = (
+                                f"[W{worker_idx}/{total_workers}] '{kw_query}' p.{page_no}: +{len(found)} jobs | "
+                                f"Single Excel Total: {len(self.raw_collected)} "
+                                f"({self.matched_count} matched, {self.unmatched_count} unmatched)"
+                            )
                         page_no += 1
                         if not await self._click_next_page(page):
                             break
@@ -651,10 +647,58 @@ class NaukriSessionWorker(PortalSessionWorker):
                         if self._stop_event.is_set():
                             break
                         await asyncio.sleep(0.5)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.last_error = f"Worker {worker_idx} ({kw_query}): {exc}"
+            finally:
+                try:
+                    if not page.is_closed():
+                        await page.close()
+                except Exception:
+                    pass
+
+    async def _search_loop(self, criteria: SearchCriteria) -> None:
+        all_kws = collect_search_keywords(criteria.keywords, criteria.resume_skills)
+        # Split into 2-keyword comma-separated chunks; each worker handles one 2-keyword chunk
+        keyword_chunks = chunk_keywords_pairs(all_kws, pair_size=2)
+        loc_clean = _normalize_naukri_location(criteria.location)
+        exp_int = max(0, int(round(criteria.experience_years)))
+
+        try:
+            ctx, _seed_page = await self._get_page(headless=self.headless_mode)
+            max_concurrent = min(len(keyword_chunks), 3)
+
+            while not self._stop_event.is_set():
+                if getattr(_seed_page, "is_closed", lambda: True)():
+                    ctx, _seed_page = await self._get_page(headless=self.headless_mode)
+
+                sem = asyncio.Semaphore(max(1, max_concurrent))
+                self.activity = (
+                    f"Running {len(keyword_chunks)} Naukri worker(s) (2 comma-separated keywords each) "
+                    f"into single Excel..."
+                )
+                worker_tasks = [
+                    asyncio.create_task(
+                        self._run_naukri_worker(
+                            idx,
+                            len(keyword_chunks),
+                            kw_chunk,
+                            ctx,
+                            sem,
+                            criteria,
+                            loc_clean,
+                            exp_int,
+                        )
+                    )
+                    for idx, kw_chunk in enumerate(keyword_chunks, start=1)
+                ]
+                await asyncio.gather(*worker_tasks, return_exceptions=True)
 
                 self.cycles_completed += 1
                 self.activity = (
-                    f"Completed cycle for '{kw_query}' ({len(self.raw_collected)} jobs). Moving to next query..."
+                    f"Completed cycle {self.cycles_completed} across {len(keyword_chunks)} 2-keyword worker(s) "
+                    f"({len(self.raw_collected)} jobs in single Excel). Waiting before next cycle..."
                 )
                 for _ in range(10):
                     if self._stop_event.is_set():
@@ -669,4 +713,5 @@ class NaukriSessionWorker(PortalSessionWorker):
             self.activity = f"Naukri search stopped with error: {exc}"
         finally:
             if self.raw_collected:
-                self.export_naukri_excel(criteria)
+                async with self._export_lock:
+                    self.export_naukri_excel(criteria)

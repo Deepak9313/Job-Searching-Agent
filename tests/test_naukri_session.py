@@ -11,6 +11,7 @@ from src.naukri_session_worker import (
     parse_cookie_input,
     parse_naukri_dom_html,
 )
+from src.portal_session_base import chunk_keywords_pairs, collect_search_keywords
 from src.web_app import app
 
 
@@ -224,3 +225,131 @@ def test_naukri_mobile_normalization_and_validation(tmp_path: Path):
         assert resp.json()["otp_required"] is False
     finally:
         web_app.naukri_worker = old_worker
+
+
+def test_chunk_keywords_pairs_and_naukri_multi_worker_single_excel(tmp_path: Path):
+    import asyncio
+
+    kws = [
+        "Laravel Developer",
+        "PHP developer",
+        "Python Developer",
+        "API Developer",
+        "Django Developer",
+        "Angular",
+    ]
+    chunks = chunk_keywords_pairs(kws, pair_size=2)
+    assert chunks == [
+        "Laravel Developer, PHP developer",
+        "Python Developer, API Developer",
+        "Django Developer, Angular",
+    ]
+    assert collect_search_keywords([], resume_skills=["Python", "FastAPI"]) == ["Python", "FastAPI"]
+    assert "k=Laravel%20Developer%2C%20PHP%20developer" in build_naukri_search_url(chunks[0], "Gurugram", 5)
+
+    db = JobDatabase(tmp_path / "multi_worker.db")
+    out_dir = tmp_path / "out"
+    worker = NaukriSessionWorker(db=db, output_dir=out_dir)
+    worker._session_filename = "naukri_single_test.xlsx"
+
+    searched_queries: list[str] = []
+
+    class _FakeLoc:
+        @property
+        def first(self):
+            return self
+
+        @property
+        def last(self):
+            return self
+
+        async def count(self) -> int:
+            return 0
+
+        async def is_visible(self) -> bool:
+            return False
+
+    class _FakePage:
+        def __init__(self):
+            self.url = ""
+            self._kw = ""
+
+        def is_closed(self) -> bool:
+            return False
+
+        async def goto(self, url: str, **kwargs):
+            self.url = url
+
+        async def close(self):
+            pass
+
+        async def inner_text(self, sel: str) -> str:
+            return ""
+
+        async def wait_for_selector(self, sel: str, timeout: int = 0):
+            pass
+
+        async def content(self) -> str:
+            slug = self._kw.replace(", ", "-").replace(" ", "-").lower()
+            return f"""
+            <div class="srp-jobtuple-wrapper">
+              <a class="title" href="https://www.naukri.com/job-{slug}">{self._kw} Engineer</a>
+              <a class="comp-name">TechCo {slug[:8]}</a>
+              <span class="expwdth">3-6 Yrs</span>
+              <span class="locWdth">Gurugram</span>
+              <span class="job-desc">Looking for {self._kw} developer</span>
+              <span class="job-post-day">Today</span>
+            </div>
+            """
+
+        def locator(self, sel: str):
+            return _FakeLoc()
+
+    class _FakeCtx:
+        async def new_page(self):
+            return _FakePage()
+
+    async def fake_get_page(headless=None):
+        return _FakeCtx(), _FakePage()
+
+    async def fake_submit(page, kw_query, loc_clean, exp_int):
+        searched_queries.append(kw_query)
+        page._kw = kw_query
+        page.url = "https://www.naukri.com/some-jobs-in-gurugram"
+        return True
+
+    async def fake_sort(page):
+        pass
+
+    async def fake_enrich(ctx, jobs, max_fetch=8):
+        pass
+
+    async def fake_next(page):
+        return False
+
+    worker._get_page = fake_get_page  # type: ignore[method-assign]
+    worker._submit_search_via_ui = fake_submit  # type: ignore[method-assign]
+    worker._try_sort_by_date_ui = fake_sort  # type: ignore[method-assign]
+    worker._enrich_jobs_hr_contacts = fake_enrich  # type: ignore[method-assign]
+    worker._click_next_page = fake_next  # type: ignore[method-assign]
+
+    criteria = SearchCriteria(keywords=kws, location="Gurugram", experience_years=5.0)
+
+    async def _run():
+        t = asyncio.create_task(worker._search_loop(criteria))
+        for _ in range(40):
+            await asyncio.sleep(0.05)
+            if worker.cycles_completed >= 1:
+                break
+        worker._stop_event.set()
+        await asyncio.wait_for(t, timeout=5)
+
+    asyncio.run(_run())
+
+    assert set(searched_queries) == set(chunks)
+    assert len(worker.raw_collected) == 3
+    single_excel = Path(worker.last_excel_path)
+    assert single_excel.exists()
+    wb = load_workbook(single_excel)
+    titles = [wb["India Jobs"].cell(row=r, column=2).value for r in range(2, wb["India Jobs"].max_row + 1)]
+    assert len(titles) == 3

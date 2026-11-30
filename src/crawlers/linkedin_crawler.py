@@ -9,6 +9,7 @@ from bs4 import BeautifulSoup
 from src.crawlers.base import DEFAULT_HEADERS, parse_experience_range, parse_posted_datetime, strip_html
 from src.india_geo import is_india_job
 from src.models import JobListing, SourceStatus
+from src.portal_session_base import collect_search_keywords
 
 # LinkedIn geoId for India
 INDIA_GEO_ID = "102713980"
@@ -100,46 +101,50 @@ async def crawl_linkedin(
     enrich_top_n: int = 20,
     timeout_seconds: float = 15.0,
 ) -> tuple[list[JobListing], SourceStatus]:
-    """Crawl public LinkedIn India job listings sorted freshest-first (sortBy=DD)."""
-    kw_query = " ".join(keywords[:5]).strip() or "software engineer"
+    """Crawl public LinkedIn India job listings across all keywords sorted freshest-first (sortBy=DD)."""
+    kw_list = collect_search_keywords(keywords, fallback="software engineer")
     loc_param = location.strip() if location and "india" in location.lower() else f"{location.strip()}, India"
     if not location or location.strip().lower() == "india":
         loc_param = "India"
 
-    collected: list[JobListing] = []
+    collected_by_link: dict[str, JobListing] = {}
     rate_limited = False
     last_error = ""
+    pages_per_kw = max_pages if len(kw_list) <= 2 else max(1, min(max_pages, 2))
 
     async with httpx.AsyncClient(headers=DEFAULT_HEADERS, timeout=timeout_seconds, follow_redirects=True) as client:
-        for page in range(max_pages):
-            start = page * 25
-            url = (
-                "https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search"
-                f"?keywords={quote_plus(kw_query)}"
-                f"&location={quote_plus(loc_param)}"
-                f"&geoId={INDIA_GEO_ID}"
-                f"&f_E={quote_plus(_map_linkedin_exp(experience_years))}"
-                f"&sortBy=DD"
-                f"&start={start}"
-            )
-            try:
-                resp = await client.get(url)
-                if resp.status_code in {403, 429, 999}:
-                    rate_limited = True
-                    last_error = f"HTTP {resp.status_code}"
+        for kw_query in kw_list:
+            for page in range(pages_per_kw):
+                start = page * 25
+                url = (
+                    "https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search"
+                    f"?keywords={quote_plus(kw_query)}"
+                    f"&location={quote_plus(loc_param)}"
+                    f"&geoId={INDIA_GEO_ID}"
+                    f"&f_E={quote_plus(_map_linkedin_exp(experience_years))}"
+                    f"&sortBy=DD"
+                    f"&start={start}"
+                )
+                try:
+                    resp = await client.get(url)
+                    if resp.status_code in {403, 429, 999}:
+                        rate_limited = True
+                        last_error = f"HTTP {resp.status_code}"
+                        break
+                    if resp.status_code != 200:
+                        last_error = f"HTTP {resp.status_code}"
+                        break
+                    batch = _parse_linkedin_cards(resp.text)
+                    if not batch:
+                        break
+                    for item in batch:
+                        collected_by_link[item.apply_link] = item
+                    await asyncio.sleep(0.4)
+                except Exception as exc:
+                    last_error = str(exc)
                     break
-                if resp.status_code != 200:
-                    last_error = f"HTTP {resp.status_code}"
-                    break
-                batch = _parse_linkedin_cards(resp.text)
-                if not batch:
-                    break
-                collected.extend(batch)
-                await asyncio.sleep(0.5)
-            except Exception as exc:
-                last_error = str(exc)
-                break
 
+        collected = list(collected_by_link.values())
         # Enrich top results with full descriptions for accurate skill filtering
         if collected and enrich_top_n > 0:
             sem = asyncio.Semaphore(5)
@@ -160,5 +165,5 @@ async def crawl_linkedin(
         source="LinkedIn",
         fetched_count=len(collected),
         status="partial" if rate_limited else "ok",
-        message=last_error or f"Fetched {len(collected)} LinkedIn India listings.",
+        message=last_error or f"Fetched {len(collected)} LinkedIn India postings across {len(kw_list)} keyword(s).",
     )

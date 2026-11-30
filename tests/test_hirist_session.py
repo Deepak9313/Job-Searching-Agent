@@ -100,8 +100,8 @@ def test_parse_hirist_dom_html_and_skips_stale():
 
 def test_parse_hirist_cookie_input():
     cookies = parse_hirist_cookie_input("Cookie: h_token=abc; session=xyz")
-    assert len(cookies) == 2
-    assert cookies[0]["domain"] == ".hirist.tech"
+    assert len(cookies) == 4
+    assert {c["domain"] for c in cookies} == {".hirist.tech", ".hirist.com"}
     assert cookies[0]["name"] == "h_token"
 
 
@@ -435,8 +435,11 @@ def test_hirist_headless_otp_flow_with_mock_page(tmp_path: Path):
                 return {"data": {"name": "Deepak"}}
             return None
 
+        async def wait_for_selector(self, sel: str, timeout: int = 0):
+            return None
+
         def locator(self, sel: str):
-            if sel == "div[role='dialog'] input[maxlength='1']":
+            if "input[maxlength='1']" in sel:
                 return _SplitLocator(sel)
             return _FakeLocator(sel)
 
@@ -457,5 +460,82 @@ def test_hirist_headless_otp_flow_with_mock_page(tmp_path: Path):
         assert res2["account_name"] == "Deepak"
         assert res2["otp_required"] is False
         assert state["typed_otp"] == "4815"
+
+    asyncio.run(_run())
+
+
+def test_hirist_otp_accepts_non_dialog_otp_identifier_and_com_redirect(tmp_path: Path):
+    db = JobDatabase(tmp_path / "otp_com.db")
+    worker = HiristSessionWorker(db=db, output_dir=tmp_path / "out")
+
+    state = {"filled": "", "otp_sent": False, "logged_in": False}
+
+    class _Loc:
+        def __init__(self, sel: str):
+            self.sel = sel
+
+        @property
+        def first(self):
+            return self
+
+        def nth(self, idx: int):
+            return self
+
+        async def count(self) -> int:
+            s = self.sel
+            if s == "body":
+                return 1
+            if "input[name='otpIdentifier']" in s and "div[role='dialog']" not in s and not state["otp_sent"]:
+                return 1
+            if s == "button:has-text('Get OTP')" and not state["otp_sent"]:
+                return 1
+            if "input[name*='otp' i]" in s and "div[role='dialog']" not in s and state["otp_sent"]:
+                return 1
+            return 0
+
+        async def is_visible(self) -> bool:
+            return await self.count() > 0
+
+        async def inner_text(self) -> str:
+            return "OTP sent" if state["otp_sent"] else ""
+
+        async def click(self) -> None:
+            if "Get OTP" in self.sel:
+                state["otp_sent"] = True
+
+        async def fill(self, val: str) -> None:
+            pass
+
+        async def type(self, val: str, delay: int = 0) -> None:
+            if "otpIdentifier" in self.sel:
+                state["filled"] = val
+
+    class _ComPage:
+        url = "https://www.hirist.com/"
+
+        async def goto(self, url: str, **kwargs):
+            self.url = "https://www.hirist.com/"
+
+        async def wait_for_selector(self, sel: str, timeout: int = 0):
+            return None
+
+        async def inner_text(self, sel: str) -> str:
+            return "OTP sent to mobile" if state["otp_sent"] else "Login here"
+
+        async def evaluate(self, script: str):
+            return None
+
+        def locator(self, sel: str):
+            return _Loc(sel)
+
+    async def fake_get_page(headless=None):
+        return object(), _ComPage()
+
+    worker._get_page = fake_get_page  # type: ignore[method-assign]
+
+    async def _run():
+        res = await worker.request_mobile_otp("9876543210")
+        assert res["otp_required"] is True
+        assert state["filled"] == "9876543210"
 
     asyncio.run(_run())

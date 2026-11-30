@@ -26,6 +26,35 @@ def has_desktop_display() -> bool:
     return bool(os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY"))
 
 
+def collect_search_keywords(
+    keywords: list[str],
+    resume_skills: list[str] | None = None,
+    fallback: str = "software developer",
+) -> list[str]:
+    """Return deduplicated search keywords from user input, falling back to resume skills."""
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for raw in keywords or []:
+        k = " ".join(str(raw).split()).strip()
+        if k and k.lower() not in seen:
+            seen.add(k.lower())
+            cleaned.append(k)
+    if not cleaned and resume_skills:
+        for raw in resume_skills:
+            k = " ".join(str(raw).split()).strip()
+            if k and k.lower() not in seen:
+                seen.add(k.lower())
+                cleaned.append(k)
+    return cleaned or [fallback]
+
+
+def chunk_keywords_pairs(keywords: list[str], pair_size: int = 2) -> list[str]:
+    """Group keywords into comma-separated chunks of at most `pair_size` items."""
+    cleaned = collect_search_keywords(keywords)
+    size = max(1, int(pair_size))
+    return [", ".join(cleaned[i : i + size]) for i in range(0, len(cleaned), size)]
+
+
 def parse_cookie_input(raw: str, default_domain: str = ".naukri.com") -> list[dict]:
     """Parse JSON cookie export or raw 'k=v; k2=v2' header into Playwright cookies."""
     text = (raw or "").strip()
@@ -105,6 +134,7 @@ class PortalSessionWorker:
         self._context = None
         self._context_headless: Optional[bool] = None
         self._login_lock = asyncio.Lock()
+        self._export_lock = asyncio.Lock()
 
         self._task: Optional[asyncio.Task] = None
         self._stop_event = asyncio.Event()

@@ -8,31 +8,32 @@ import httpx
 from src.crawlers.base import DEFAULT_HEADERS, parse_experience_range, parse_posted_datetime, strip_html
 from src.india_geo import is_india_job
 from src.models import JobListing, SourceStatus
+from src.portal_session_base import collect_search_keywords
 
 
 async def _fetch_remotive(client: httpx.AsyncClient, keywords: list[str]) -> list[JobListing]:
-    query = " ".join(keywords[:3]).strip()
-    url = "https://remotive.com/api/remote-jobs"
-    params = {"search": query} if query else {}
-    resp = await client.get(url, params=params)
-    if resp.status_code != 200:
-        return []
-    data = resp.json()
-    results: list[JobListing] = []
-    for item in data.get("jobs", []):
-        loc = str(item.get("candidate_required_location") or "")
-        desc = strip_html(str(item.get("description") or ""))
-        if not is_india_job(loc, desc) and "worldwide" not in loc.lower() and "anywhere" not in loc.lower():
+    kw_list = collect_search_keywords(keywords, fallback="developer")
+    results_by_link: dict[str, JobListing] = {}
+    for query in kw_list:
+        url = "https://remotive.com/api/remote-jobs"
+        params = {"search": query} if query else {}
+        resp = await client.get(url, params=params)
+        if resp.status_code != 200:
             continue
-        title = str(item.get("title") or "").strip()
-        company = str(item.get("company_name") or "").strip()
-        apply_link = str(item.get("url") or "").strip()
-        if not title or not apply_link:
-            continue
-        posted_raw = str(item.get("publication_date") or "")
-        min_e, max_e, exp_lbl = parse_experience_range(desc)
-        results.append(
-            JobListing(
+        data = resp.json()
+        for item in data.get("jobs", []):
+            loc = str(item.get("candidate_required_location") or "")
+            desc = strip_html(str(item.get("description") or ""))
+            if not is_india_job(loc, desc) and "worldwide" not in loc.lower() and "anywhere" not in loc.lower():
+                continue
+            title = str(item.get("title") or "").strip()
+            company = str(item.get("company_name") or "").strip()
+            apply_link = str(item.get("url") or "").strip()
+            if not title or not apply_link or apply_link in results_by_link:
+                continue
+            posted_raw = str(item.get("publication_date") or "")
+            min_e, max_e, exp_lbl = parse_experience_range(desc)
+            results_by_link[apply_link] = JobListing(
                 title=title,
                 company=company or "Unknown",
                 apply_link=apply_link,
@@ -48,8 +49,7 @@ async def _fetch_remotive(client: httpx.AsyncClient, keywords: list[str]) -> lis
                 salary=str(item.get("salary") or ""),
                 is_remote_india=True,
             )
-        )
-    return results
+    return list(results_by_link.values())
 
 
 async def _fetch_adzuna_india(
@@ -62,36 +62,36 @@ async def _fetch_adzuna_india(
     if not app_id or not app_key:
         return []
 
-    what = " ".join(keywords[:4]).strip() or "developer"
+    kw_list = collect_search_keywords(keywords, fallback="developer")
     where = location if location and location.lower() != "remote" else "India"
     url = "https://api.adzuna.com/v1/api/jobs/in/search/1"
-    params = {
-        "app_id": app_id,
-        "app_key": app_key,
-        "results_per_page": 50,
-        "what": what,
-        "where": where,
-        "sort_by": "date",
-    }
-    resp = await client.get(url, params=params)
-    if resp.status_code != 200:
-        return []
-    data = resp.json()
-    results: list[JobListing] = []
-    for item in data.get("results", []):
-        title = str(item.get("title") or "").strip()
-        company = str((item.get("company") or {}).get("display_name") or "Unknown").strip()
-        loc = str((item.get("location") or {}).get("display_name") or "India").strip()
-        apply_link = str(item.get("redirect_url") or "").strip()
-        desc = strip_html(str(item.get("description") or ""))
-        if not title or not apply_link:
+    results_by_link: dict[str, JobListing] = {}
+    for what in kw_list:
+        params = {
+            "app_id": app_id,
+            "app_key": app_key,
+            "results_per_page": 50,
+            "what": what,
+            "where": where,
+            "sort_by": "date",
+        }
+        resp = await client.get(url, params=params)
+        if resp.status_code != 200:
             continue
-        if not is_india_job(loc, desc, source_is_india_board=True):
-            continue
-        posted_raw = str(item.get("created") or "")
-        min_e, max_e, exp_lbl = parse_experience_range(desc)
-        results.append(
-            JobListing(
+        data = resp.json()
+        for item in data.get("results", []):
+            title = str(item.get("title") or "").strip()
+            company = str((item.get("company") or {}).get("display_name") or "Unknown").strip()
+            loc = str((item.get("location") or {}).get("display_name") or "India").strip()
+            apply_link = str(item.get("redirect_url") or "").strip()
+            desc = strip_html(str(item.get("description") or ""))
+            if not title or not apply_link or apply_link in results_by_link:
+                continue
+            if not is_india_job(loc, desc, source_is_india_board=True):
+                continue
+            posted_raw = str(item.get("created") or "")
+            min_e, max_e, exp_lbl = parse_experience_range(desc)
+            results_by_link[apply_link] = JobListing(
                 title=title,
                 company=company,
                 apply_link=apply_link,
@@ -105,8 +105,7 @@ async def _fetch_adzuna_india(
                 posted_at=parse_posted_datetime(posted_raw),
                 posted_raw=posted_raw,
             )
-        )
-    return results
+    return list(results_by_link.values())
 
 
 async def _fetch_arbeitnow(client: httpx.AsyncClient) -> list[JobListing]:
